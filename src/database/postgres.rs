@@ -414,7 +414,7 @@ impl DatabaseAdapter for PostgresAdapter {
                 "SELECT n.nspname, c.relname \
                  FROM pg_class c \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE c.relkind = 'r' \
+                 WHERE c.relkind IN ('r', 'p') \
                    AND n.nspname NOT LIKE 'pg_%' \
                    AND n.nspname != 'information_schema' \
                  ORDER BY n.nspname, c.relname",
@@ -475,24 +475,41 @@ impl DatabaseAdapter for PostgresAdapter {
 
         let table_rows = client
             .query(
-                "SELECT n.nspname, c.relname \
-                 FROM pg_class c \
-                 JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE c.relkind = 'r' \
-                   AND n.nspname NOT LIKE 'pg_%' \
-                   AND n.nspname != 'information_schema' \
-                 ORDER BY n.nspname, c.relname",
+                "SELECT n.nspname, c.relname, pn.nspname, parent.relname,
+                        pg_get_expr(c.relpartbound, c.oid), pg_get_partkeydef(c.oid)
+                 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 LEFT JOIN pg_inherits i ON i.inhrelid = c.oid AND c.relispartition
+                 LEFT JOIN pg_class parent ON parent.oid = i.inhparent
+                 LEFT JOIN pg_namespace pn ON pn.oid = parent.relnamespace
+                 WHERE c.relkind IN ('r', 'p')
+                   AND n.nspname NOT LIKE 'pg_%'
+                   AND n.nspname != 'information_schema'
+                 ORDER BY CASE WHEN c.relispartition THEN
+                              (SELECT count(*) FROM pg_partition_ancestors(c.oid))
+                          ELSE 0 END, n.nspname, c.relname",
                 &[],
             )
             .await
             .map_err(|e| DumperError::Database(e.to_string()))?;
 
-        let mut table_names = Vec::new();
-        for row in table_rows {
-            let schema: String = row.get(0);
-            let table: String = row.get(1);
-            table_names.push((schema, table));
+        struct TableMeta {
+            schema: String,
+            name: String,
+            partition: Option<(String, String, String)>,
+            partition_key: Option<String>,
         }
+        let tables: Vec<_> = table_rows
+            .into_iter()
+            .map(|row| TableMeta {
+                schema: row.get(0),
+                name: row.get(1),
+                partition: row
+                    .get::<_, Option<String>>(4)
+                    .map(|bound| (row.get(2), row.get(3), bound)),
+                partition_key: row.get(5),
+            })
+            .collect();
 
         // 3. Stream Header
         let header = StreamHeader {
@@ -633,8 +650,8 @@ impl DatabaseAdapter for PostgresAdapter {
 
         // Prepare the array of full table identifiers for targeted fetching
         let mut target_tables = Vec::new();
-        for (schema, table) in &table_names {
-            target_tables.push(format!("{}.{}", schema, table));
+        for table in &tables {
+            target_tables.push(format!("{}.{}", table.schema, table.name));
         }
 
         // Pre-fetch all column metadata for all target tables to avoid N+1 queries
@@ -652,9 +669,12 @@ impl DatabaseAdapter for PostgresAdapter {
                  JOIN pg_class c ON c.oid = a.attrelid \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
                  LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+                 LEFT JOIN pg_attribute root_col ON c.relispartition AND \
+                   root_col.attrelid = pg_partition_root(c.oid) AND root_col.attname = a.attname \
+                   AND root_col.attnum > 0 AND NOT root_col.attisdropped \
                  WHERE (n.nspname || '.' || c.relname) = ANY($1) \
                    AND a.attnum > 0 AND NOT a.attisdropped \
-                 ORDER BY n.nspname, c.relname, a.attnum",
+                 ORDER BY n.nspname, c.relname, COALESCE(root_col.attnum, a.attnum)",
                 &[&target_tables],
             )
             .await
@@ -682,7 +702,9 @@ impl DatabaseAdapter for PostgresAdapter {
         let mut tables_backed_up = 0;
         let total_rows = 0u64;
 
-        for (schema, table) in &table_names {
+        for meta in &tables {
+            let (schema, table) = (&meta.schema, &meta.name);
+            let mut column_options = Vec::new();
             let mut columns = Vec::new();
             let mut col_defs = Vec::new();
 
@@ -696,6 +718,16 @@ impl DatabaseAdapter for PostgresAdapter {
                         def.push_str(&format!(" DEFAULT {}", d));
                     }
                     col_defs.push(def);
+                    if meta.partition.is_some() && (default_val.is_some() || !is_nullable) {
+                        let mut option = format!("{} WITH OPTIONS", quote_pg_identifier(&col_name));
+                        if !is_nullable {
+                            option.push_str(" NOT NULL");
+                        }
+                        if let Some(ref value) = default_val {
+                            option.push_str(&format!(" DEFAULT {}", value));
+                        }
+                        column_options.push(option);
+                    }
 
                     columns.push(TableColumnMeta {
                         name: col_name,
@@ -706,12 +738,41 @@ impl DatabaseAdapter for PostgresAdapter {
                 }
             }
 
-            let create_sql = format!(
-                "CREATE TABLE IF NOT EXISTS {}.{} ({});",
+            let mut create_sql = format!(
+                "CREATE TABLE IF NOT EXISTS {}.{}",
                 quote_pg_identifier(schema),
-                quote_pg_identifier(table),
-                col_defs.join(", ")
+                quote_pg_identifier(table)
             );
+            if let Some((parent_schema, parent_table, bound)) = &meta.partition {
+                create_sql.push_str(&format!(
+                    " PARTITION OF {}.{}",
+                    quote_pg_identifier(parent_schema),
+                    quote_pg_identifier(parent_table)
+                ));
+                if !column_options.is_empty() {
+                    create_sql.push_str(&format!(" ({})", column_options.join(", ")));
+                }
+                create_sql.push_str(&format!(" {}", bound));
+            } else {
+                create_sql.push_str(&format!(" ({})", col_defs.join(", ")));
+            }
+            if let Some(key) = &meta.partition_key {
+                create_sql.push_str(&format!(" PARTITION BY {}", key));
+            }
+            create_sql.push(';');
+
+            // A table attached as a partition can have a different physical column
+            // order. The recreated partition inherits the root's column order.
+            let copy_columns = if meta.partition.is_some() && !columns.is_empty() {
+                let names = columns
+                    .iter()
+                    .map(|column| quote_pg_identifier(&column.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(" ({})", names)
+            } else {
+                String::new()
+            };
 
             encoder
                 .write_record(&StreamRecord::TableSchema(TableSchemaRecord {
@@ -722,11 +783,17 @@ impl DatabaseAdapter for PostgresAdapter {
                 }))
                 .await?;
 
+            if meta.partition_key.is_some() {
+                tables_backed_up += 1;
+                continue;
+            }
+
             // Stream COPY Data directly
             let copy_sql = format!(
-                "COPY {}.{} TO STDOUT (FORMAT binary)",
+                "COPY {}.{}{} TO STDOUT (FORMAT binary)",
                 quote_pg_identifier(schema),
-                quote_pg_identifier(table)
+                quote_pg_identifier(table),
+                copy_columns
             );
             let copy_out = client.copy_out(&copy_sql).await.map_err(|e| {
                 DumperError::Database(format!("COPY OUT failed for {}.{}: {}", schema, table, e))
@@ -950,6 +1017,7 @@ impl DatabaseAdapter for PostgresAdapter {
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
                  WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
                    AND n.nspname NOT LIKE 'pg_temp_%' \
+                   AND NOT EXISTS (SELECT 1 FROM pg_inherits pi WHERE pi.inhrelid = i.oid) \
                    AND NOT EXISTS ( \
                        SELECT 1 FROM pg_constraint con WHERE con.conindid = i.oid \
                    ) \
@@ -986,6 +1054,8 @@ impl DatabaseAdapter for PostgresAdapter {
                  WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
                    AND n.nspname NOT LIKE 'pg_temp_%'
                    AND con.contype IN ('p', 'f', 'u', 'c')
+                   AND con.conparentid = 0
+                   AND (NOT c.relispartition OR con.conislocal)
                  ORDER BY con.contype DESC", // Primary keys 'p', then others
                 &[],
             )
@@ -1022,7 +1092,7 @@ impl DatabaseAdapter for PostgresAdapter {
                  FROM pg_trigger t
                  JOIN pg_class c ON t.tgrelid = c.oid
                  JOIN pg_namespace n ON c.relnamespace = n.oid
-                 WHERE NOT t.tgisinternal
+                 WHERE NOT t.tgisinternal AND t.tgparentid = 0
                    AND n.nspname NOT LIKE 'pg_%' AND n.nspname != 'information_schema'",
                 &[],
             )
