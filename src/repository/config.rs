@@ -1,6 +1,5 @@
 use crate::crypto::envelope::KeyEnvelope;
 use crate::error::DumperError;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const REPO_FORMAT_VERSION: u32 = 1;
@@ -10,7 +9,7 @@ pub const CONFIG_FILE_PATH: &str = "config";
 pub struct RepositoryConfig {
     pub format_version: u32,
     pub repository_id: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: jiff::Timestamp,
     pub envelope: KeyEnvelope,
 }
 
@@ -22,7 +21,7 @@ impl RepositoryConfig {
         let config = Self {
             format_version: REPO_FORMAT_VERSION,
             repository_id,
-            created_at: Utc::now(),
+            created_at: jiff::Timestamp::now(),
             envelope,
         };
 
@@ -37,5 +36,25 @@ impl RepositoryConfig {
             )));
         }
         self.envelope.unlock(password)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_original_timestamp_format() {
+        let json = r#"{
+            "format_version": 1,
+            "repository_id": "legacy",
+            "created_at": "2026-09-08T02:00:00.123456Z",
+            "envelope": {"salt_hex":"", "encrypted_master_key_hex":""}
+        }"#;
+        let config: RepositoryConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["created_at"],
+            "2026-09-08T02:00:00.123456Z"
+        );
     }
 }
