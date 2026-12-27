@@ -501,7 +501,7 @@ impl DatabaseAdapter for PostgresAdapter {
             database: database.clone(),
             server_version: server_version.clone(),
             dumper_version: crate::VERSION.into(),
-            start_time: chrono::Utc::now().timestamp(),
+            start_time: jiff::Timestamp::now().as_second(),
         };
         encoder.write_record(&StreamRecord::Header(header)).await?;
 
@@ -845,36 +845,40 @@ impl DatabaseAdapter for PostgresAdapter {
             })
             .collect();
 
-        let dep_rows = client
+        let func_rows = client
             .query(
-                "SELECT DISTINCT
-                    r.ev_class::int8 AS view_oid,
-                    d.refobjid::int8 AS ref_view_oid
-                 FROM pg_depend d
-                 JOIN pg_rewrite r ON r.oid = d.objid
-                 JOIN pg_class c1 ON c1.oid = r.ev_class AND c1.relkind IN ('v', 'm')
-                 JOIN pg_class c2 ON c2.oid = d.refobjid AND c2.relkind IN ('v', 'm')
-                 WHERE d.classid = 'pg_rewrite'::regclass
-                   AND d.refclassid = 'pg_class'::regclass
-                   AND r.ev_class <> d.refobjid",
+                "SELECT -p.oid::int8, n.nspname, p.proname, pg_get_functiondef(p.oid)
+                 FROM pg_proc p
+                 JOIN pg_namespace n ON n.oid = p.pronamespace
+                 WHERE p.prokind IN ('f', 'p')
+                   AND n.nspname NOT LIKE 'pg_%'
+                   AND n.nspname != 'information_schema'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM pg_depend d
+                     WHERE d.classid = 'pg_proc'::regclass
+                       AND d.objid = p.oid
+                       AND d.deptype = 'e'
+                   )",
                 &[],
             )
             .await
-            .map_err(|e| {
-                DumperError::Database(format!(
-                    "Failed to query view dependencies from pg_depend: {}",
-                    e
-                ))
-            })?;
+            .map_err(|e| DumperError::Database(format!("Failed to query functions: {}", e)))?;
 
-        let deps: Vec<(i64, i64)> = dep_rows
-            .into_iter()
-            .map(|row| (row.get(0), row.get(1)))
-            .collect();
+        // Negative IDs identify pg_proc; positive IDs identify pg_class.
+        let mut routines = HashMap::new();
+        for row in func_rows {
+            routines.insert(
+                row.get(0),
+                RoutineRecord {
+                    schema_name: row.get(1),
+                    name: row.get(2),
+                    routine_type: "FUNCTION".into(),
+                    sql: row.get(3),
+                },
+            );
+        }
 
-        let ordered_views = sort_views_topologically(raw_views, &deps);
-
-        for view in ordered_views {
+        for view in raw_views {
             let sql = if view.is_materialized {
                 format!(
                     "CREATE MATERIALIZED VIEW {}.{} AS {}",
@@ -895,49 +899,44 @@ impl DatabaseAdapter for PostgresAdapter {
             } else {
                 "VIEW"
             };
-            encoder
-                .write_record(&StreamRecord::Routine(RoutineRecord {
+            routines.insert(
+                view.oid,
+                RoutineRecord {
                     schema_name: view.schema,
                     name: view.name,
                     routine_type: r_type.into(),
                     sql,
-                }))
-                .await?;
+                },
+            );
         }
 
-        // 7. Functions
-        let func_rows = client
+        let dep_rows = client
             .query(
-                "SELECT n.nspname, p.proname, pg_get_functiondef(p.oid)
-                 FROM pg_proc p
-                 JOIN pg_namespace n ON n.oid = p.pronamespace
-                 WHERE p.prokind IN ('f', 'p')
-                   AND n.nspname NOT LIKE 'pg_%'
-                   AND n.nspname != 'information_schema'
-                   AND NOT EXISTS (
-                     SELECT 1 FROM pg_depend d
-                     WHERE d.classid = 'pg_proc'::regclass
-                       AND d.objid = p.oid
-                       AND d.deptype = 'e'
-                   )",
+                "SELECT DISTINCT CASE WHEN d.classid = 'pg_proc'::regclass
+                                      THEN -d.objid::int8 ELSE r.ev_class::int8 END,
+                                 CASE WHEN d.refclassid = 'pg_proc'::regclass
+                                      THEN -d.refobjid::int8 ELSE d.refobjid::int8 END
+                 FROM pg_depend d
+                 LEFT JOIN pg_rewrite r
+                   ON d.classid = 'pg_rewrite'::regclass AND r.oid = d.objid
+                 WHERE (d.classid = 'pg_proc'::regclass OR r.rulename = '_RETURN')
+                   AND d.refclassid IN ('pg_proc'::regclass, 'pg_class'::regclass)",
                 &[],
             )
             .await
-            .map_err(|e| DumperError::Database(format!("Failed to query functions: {}", e)))?;
-
-        for row in func_rows {
-            let schema: String = row.get(0);
-            let func_name: String = row.get(1);
-            if let Some(func_def) = row.get::<_, Option<String>>(2) {
-                encoder
-                    .write_record(&StreamRecord::Routine(RoutineRecord {
-                        schema_name: schema,
-                        name: func_name,
-                        routine_type: "FUNCTION".into(),
-                        sql: func_def,
-                    }))
-                    .await?;
-            }
+            .map_err(|e| {
+                DumperError::Database(format!("Failed to query routine dependencies: {}", e))
+            })?;
+        let deps: Vec<(i64, i64)> = dep_rows
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        for id in dependency_order(&routines, &deps, |r| (&r.schema_name, &r.name)) {
+            encoder
+                .write_record(&StreamRecord::Routine(
+                    routines.remove(&id).expect("ordered routine exists"),
+                ))
+                .await?;
         }
 
         // 8. Secondary Indexes
@@ -1341,12 +1340,18 @@ pub struct ViewMeta {
 /// Ties between views with equal dependency priority are resolved alphabetically by `(schema, name)`.
 /// If a cyclic dependency is detected, remaining views fall back to alphabetical ordering with a warning.
 pub fn sort_views_topologically(views: Vec<ViewMeta>, deps: &[(i64, i64)]) -> Vec<ViewMeta> {
-    if views.is_empty() {
-        return views;
-    }
+    let mut by_id: HashMap<_, _> = views.into_iter().map(|v| (v.oid, v)).collect();
+    dependency_order(&by_id, deps, |v| (&v.schema, &v.name))
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .collect()
+}
 
-    let view_map: HashMap<i64, ViewMeta> = views.into_iter().map(|v| (v.oid, v)).collect();
-
+fn dependency_order<T>(
+    view_map: &HashMap<i64, T>,
+    deps: &[(i64, i64)],
+    names: impl Fn(&T) -> (&str, &str),
+) -> Vec<i64> {
     let mut in_deps: HashMap<i64, HashSet<i64>> = HashMap::new();
     let mut out_deps: HashMap<i64, Vec<i64>> = HashMap::new();
 
@@ -1367,11 +1372,11 @@ pub fn sort_views_topologically(views: Vec<ViewMeta>, deps: &[(i64, i64)]) -> Ve
 
     // Ready set: views with 0 incoming dependencies.
     // Stored as (schema, name, oid) in BTreeSet for deterministic alphabetical tie-breaking.
-    let mut ready: BTreeSet<(String, String, i64)> = BTreeSet::new();
+    let mut ready: BTreeSet<(&str, &str, i64)> = BTreeSet::new();
     for (&oid, dep_set) in &in_deps {
         if dep_set.is_empty() {
-            let v = &view_map[&oid];
-            ready.insert((v.schema.clone(), v.name.clone(), oid));
+            let (schema, name) = names(&view_map[&oid]);
+            ready.insert((schema, name, oid));
         }
     }
 
@@ -1380,15 +1385,15 @@ pub fn sort_views_topologically(views: Vec<ViewMeta>, deps: &[(i64, i64)]) -> Ve
 
     while let Some((_, _, oid)) = ready.pop_first() {
         visited.insert(oid);
-        sorted.push(view_map[&oid].clone());
+        sorted.push(oid);
 
         if let Some(dependents) = out_deps.get(&oid) {
             for &dep_oid in dependents {
                 if let Some(pending) = in_deps.get_mut(&dep_oid) {
                     pending.remove(&oid);
                     if pending.is_empty() && !visited.contains(&dep_oid) {
-                        let dep_view = &view_map[&dep_oid];
-                        ready.insert((dep_view.schema.clone(), dep_view.name.clone(), dep_oid));
+                        let (schema, name) = names(&view_map[&dep_oid]);
+                        ready.insert((schema, name, dep_oid));
                     }
                 }
             }
@@ -1398,14 +1403,14 @@ pub fn sort_views_topologically(views: Vec<ViewMeta>, deps: &[(i64, i64)]) -> Ve
     // If there's a cycle or unvisited views, fall back to alphabetical for remaining
     if sorted.len() < view_map.len() {
         eprintln!(
-            "Warning: circular dependency detected among PostgreSQL views; falling back to alphabetical order for remaining views"
+            "Warning: circular dependency detected among PostgreSQL routines or views; falling back to alphabetical order for remaining views"
         );
         let mut remaining: Vec<_> = view_map
-            .values()
-            .filter(|v| !visited.contains(&v.oid))
-            .cloned()
+            .keys()
+            .filter(|id| !visited.contains(*id))
+            .copied()
             .collect();
-        remaining.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
+        remaining.sort_by_key(|id| (names(&view_map[id]), *id));
         sorted.extend(remaining);
     }
 
