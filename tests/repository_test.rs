@@ -189,6 +189,22 @@ async fn test_prune_safety_on_corrupt_or_unreadable_snapshot() {
     let found_by_full_id = engine.find_snapshot("snap_valid_full").await.unwrap();
     assert_eq!(found_by_full_id.id, "snap_valid");
 
+    let mut sibling = snap.clone();
+    sibling.id = "snap_variant".into();
+    sibling.full_id = "snap_valid_full_other".into();
+    engine.commit_snapshot(&sibling).await.unwrap();
+
+    let err = engine.find_snapshot("snap_va").await.unwrap_err();
+    assert!(err.to_string().contains("ambiguous"));
+    assert_eq!(
+        engine.find_snapshot("snap_var").await.unwrap().id,
+        sibling.id
+    );
+    assert_eq!(
+        engine.find_snapshot("snap_valid_full").await.unwrap().id,
+        snap.id
+    );
+
     // prune() MUST abort with an error and must NOT delete any blobs!
     let prune_res = engine.prune().await;
     assert!(
