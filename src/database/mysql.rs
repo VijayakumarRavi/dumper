@@ -171,7 +171,7 @@ impl DatabaseAdapter for MysqlAdapter {
             database: meta.database.clone(),
             server_version: meta.server_version.clone(),
             dumper_version: crate::VERSION.into(),
-            start_time: chrono::Utc::now().timestamp(),
+            start_time: jiff::Timestamp::now().as_second(),
         };
         encoder.write_record(&StreamRecord::Header(header)).await?;
 
