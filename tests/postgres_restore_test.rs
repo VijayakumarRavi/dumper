@@ -962,6 +962,54 @@ async fn test_postgres_concurrent_write_consistency() {
 }
 
 #[tokio::test]
+async fn test_postgres_identity_roundtrip() {
+    let _guard = PG_TEST_MUTEX.lock().await;
+    let Some(pg) = TestPgServer::start() else {
+        eprintln!("Skipping test: PostgreSQL not available");
+        return;
+    };
+    let url = format!("postgres://postgres@127.0.0.1:{}/postgres", pg.port);
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    client.batch_execute("CREATE TABLE widgets (id integer GENERATED ALWAYS AS IDENTITY (START WITH 10 INCREMENT BY 5), label text);
+INSERT INTO widgets (label) VALUES ('one'), ('two');").await.unwrap();
+
+    let adapter = PostgresAdapter::new(&url);
+    let mut bytes = Vec::new();
+    let mut encoder = StreamEncoder::new(&mut bytes);
+    adapter.backup(&mut encoder).await.unwrap();
+    encoder.finish().await.unwrap();
+    client
+        .batch_execute("DROP TABLE widgets CASCADE")
+        .await
+        .unwrap();
+
+    let mut decoder = StreamDecoder::new(&bytes[..]);
+    adapter
+        .restore(
+            &mut decoder,
+            &RestoreOptions {
+                target_database_override: None,
+                drop_existing: false,
+                single_transaction: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let row = client
+        .query_one(
+            "INSERT INTO widgets (label) VALUES ('three') RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), 20);
+}
+
+#[tokio::test]
 async fn test_postgres_view_dependency_order_restoration() {
     let _guard = PG_TEST_MUTEX.lock().await;
 

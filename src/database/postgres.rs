@@ -501,7 +501,7 @@ impl DatabaseAdapter for PostgresAdapter {
             database: database.clone(),
             server_version: server_version.clone(),
             dumper_version: crate::VERSION.into(),
-            start_time: chrono::Utc::now().timestamp(),
+            start_time: jiff::Timestamp::now().as_second(),
         };
         encoder.write_record(&StreamRecord::Header(header)).await?;
 
@@ -600,18 +600,22 @@ impl DatabaseAdapter for PostgresAdapter {
         // 3.6 Sequence Definitions
         let seq_ddl_rows = client
             .query(
-                "SELECT schemaname, sequencename, \
-                 'CREATE SEQUENCE IF NOT EXISTS \"' || schemaname || '\".\"' || sequencename || '\"' || \
-                 ' AS ' || data_type || \
-                 ' INCREMENT BY ' || increment_by || \
-                 ' MINVALUE ' || min_value || \
-                 ' MAXVALUE ' || max_value || \
-                 ' START WITH ' || start_value || \
-                 CASE WHEN cycle THEN ' CYCLE' ELSE ' NO CYCLE' END || \
-                 ' CACHE ' || cache_size || ';' \
-                 FROM pg_sequences \
-                 WHERE schemaname NOT LIKE 'pg_%' AND schemaname != 'information_schema' \
-                 ORDER BY schemaname, sequencename",
+                "SELECT ns.nspname, seq.relname, format('%I.%I', ns.nspname, seq.relname),
+                        format('INCREMENT BY %s MINVALUE %s MAXVALUE %s START WITH %s %s CACHE %s',
+                               s.seqincrement, s.seqmin, s.seqmax, s.seqstart,
+                               CASE WHEN s.seqcycle THEN 'CYCLE' ELSE 'NO CYCLE' END, s.seqcache),
+                        format_type(s.seqtypid, NULL),
+                        tn.nspname, tbl.relname, col.attname
+                 FROM pg_sequence s
+                 JOIN pg_class seq ON seq.oid = s.seqrelid
+                 JOIN pg_namespace ns ON ns.oid = seq.relnamespace
+                 LEFT JOIN pg_depend d ON d.classid = 'pg_class'::regclass
+                    AND d.objid = seq.oid AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'i'
+                 LEFT JOIN pg_class tbl ON tbl.oid = d.refobjid
+                 LEFT JOIN pg_namespace tn ON tn.oid = tbl.relnamespace
+                 LEFT JOIN pg_attribute col ON col.attrelid = tbl.oid AND col.attnum = d.refobjsubid
+                 WHERE ns.nspname NOT LIKE 'pg_%' AND ns.nspname != 'information_schema'
+                 ORDER BY ns.nspname, seq.relname",
                 &[],
             )
             .await
@@ -619,10 +623,25 @@ impl DatabaseAdapter for PostgresAdapter {
                 DumperError::Database(format!("Failed to query sequence definitions: {}", e))
             })?;
 
+        let mut identity_sequences = HashMap::new();
         for srow in seq_ddl_rows {
             let schema: String = srow.get(0);
             let seq: String = srow.get(1);
-            let sql: String = srow.get(2);
+            let qualified_name: String = srow.get(2);
+            let options: String = srow.get(3);
+            let data_type: String = srow.get(4);
+            if let (Some(schema), Some(table), Some(column)) = (
+                srow.get::<_, Option<String>>(5),
+                srow.get::<_, Option<String>>(6),
+                srow.get::<_, Option<String>>(7),
+            ) {
+                identity_sequences.insert((schema, table, column), (qualified_name, options));
+                continue;
+            }
+            let sql = format!(
+                "CREATE SEQUENCE IF NOT EXISTS {} AS {} {};",
+                qualified_name, data_type, options
+            );
             encoder
                 .write_record(&StreamRecord::PreData(PreDataRecord {
                     name: format!("{}.{}", schema, seq),
@@ -647,7 +666,7 @@ impl DatabaseAdapter for PostgresAdapter {
                     a.attname::text, \
                     format_type(a.atttypid, a.atttypmod), \
                     not a.attnotnull, \
-                    pg_get_expr(d.adbin, d.adrelid) \
+                    pg_get_expr(d.adbin, d.adrelid), CASE WHEN c.relispartition THEN NULL ELSE a.attidentity END \
                  FROM pg_attribute a \
                  JOIN pg_class c ON c.oid = a.attrelid \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -660,7 +679,7 @@ impl DatabaseAdapter for PostgresAdapter {
             .await
             .map_err(|e| DumperError::Database(e.to_string()))?;
 
-        type ColumnMetadata = (String, String, bool, Option<String>);
+        type ColumnMetadata = (String, String, bool, Option<String>, i8);
         let mut table_columns_map: HashMap<(String, String), Vec<ColumnMetadata>> = HashMap::new();
         for crow in all_col_rows {
             let schema: String = crow.get(0);
@@ -675,6 +694,7 @@ impl DatabaseAdapter for PostgresAdapter {
                 data_type,
                 is_nullable,
                 default_val,
+                crow.get::<_, Option<i8>>(6).unwrap_or_default(),
             ));
         }
 
@@ -687,12 +707,30 @@ impl DatabaseAdapter for PostgresAdapter {
             let mut col_defs = Vec::new();
 
             if let Some(cols) = table_columns_map.remove(&(schema.clone(), table.clone())) {
-                for (col_name, data_type, is_nullable, default_val) in cols {
+                for (col_name, data_type, is_nullable, default_val, identity) in cols {
                     let mut def = format!("{} {}", quote_pg_identifier(&col_name), data_type);
                     if !is_nullable {
                         def.push_str(" NOT NULL");
                     }
-                    if let Some(ref d) = default_val {
+                    if identity == b'a' as i8 || identity == b'd' as i8 {
+                        let (sequence, options) = identity_sequences
+                            .remove(&(schema.clone(), table.clone(), col_name.clone()))
+                            .ok_or_else(|| {
+                                DumperError::Database(format!(
+                                    "Identity sequence missing for {}.{}.{}",
+                                    schema, table, col_name
+                                ))
+                            })?;
+                        let mode = if identity == b'a' as i8 {
+                            "ALWAYS"
+                        } else {
+                            "BY DEFAULT"
+                        };
+                        def.push_str(&format!(
+                            " GENERATED {} AS IDENTITY (SEQUENCE NAME {} {})",
+                            mode, sequence, options
+                        ));
+                    } else if let Some(ref d) = default_val {
                         def.push_str(&format!(" DEFAULT {}", d));
                     }
                     col_defs.push(def);
