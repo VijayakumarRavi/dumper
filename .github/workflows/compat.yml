@@ -126,18 +126,25 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install MariaDB client
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq mariadb-client
 
       - name: Build Dumper
         run: cargo build --release
 
       - name: Test MariaDB ${{ matrix.mariadb_version }} (Deep Data & Schema Compare)
+        env:
+          MARIADB_CONTAINER: ${{ job.services.mariadb.id }}
         run: |
+          client=$(mktemp)
+          trap 'rm -f "$client"' EXIT
+          cat > "$client" <<'EOF'
+          #!/usr/bin/env bash
+          exec docker exec -i "$MARIADB_CONTAINER" mariadb "$@"
+          EOF
+          chmod +x "$client"
           ./scripts/ci/test-e2e-mysql.sh \
             "mysql://root:testpassword@127.0.0.1:3306/compat_mariadb" \
             "/tmp/dumper-mariadb-${{ matrix.mariadb_version }}" \
-            "mariadb" \
+            "$client" \
             "./target/release/dumper"
 
   result:
