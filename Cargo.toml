@@ -34,7 +34,7 @@ zeroize = { version = "1.8", default-features = false, features = ["alloc", "zer
 zstd = { version = "0.13", default-features = false }
 
 # Serialization & Datetimes
-chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+jiff = { version = "0.2", features = ["serde"] }
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc", "std"] }
 
