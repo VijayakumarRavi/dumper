@@ -381,3 +381,49 @@ async fn test_concurrent_backup_and_prune_mutual_exclusion() {
         .unwrap();
     post_prune_backup.release().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_restore_locks_before_snapshot_lookup() {
+    let _test_guard = TEST_LOCK_MUTEX.lock().await;
+    let dir = tempdir().unwrap();
+    let backend = std::sync::Arc::new(
+        dumper::repository::local::LocalBackend::new(dir.path())
+            .await
+            .unwrap(),
+    );
+    RepositoryEngine::init(backend.clone(), "test-pass-restore")
+        .await
+        .unwrap();
+
+    let restore_missing = || {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_dumper"))
+            .arg("--repository")
+            .arg(dir.path())
+            .args([
+                "--password",
+                "test-pass-restore",
+                "restore",
+                "missing",
+                "--target",
+                "postgres://localhost/unused",
+            ])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        String::from_utf8_lossy(&result.stderr).into_owned()
+    };
+
+    let mut lock = RepositoryLock::acquire(backend.clone(), LockType::Exclusive)
+        .await
+        .unwrap();
+    assert!(restore_missing().contains("exclusively locked"));
+    lock.release().await.unwrap();
+
+    assert!(restore_missing().contains("not found"));
+    RepositoryLock::acquire(backend, LockType::Exclusive)
+        .await
+        .unwrap()
+        .release()
+        .await
+        .unwrap();
+}

@@ -366,8 +366,15 @@ async fn dispatch_engine_command<B: StorageBackend + 'static>(
         }
 
         Commands::Restore(args) => {
-            let snapshot = engine.find_snapshot(&args.snapshot_id).await?;
             let mut lock = RepositoryLock::acquire(backend.clone(), LockType::Shared).await?;
+            let snapshot = match engine.find_snapshot(&args.snapshot_id).await {
+                Ok(snapshot) => snapshot,
+                Err(err) => {
+                    // Finish cleanup before the CLI exits on a lookup failure.
+                    let _ = lock.release().await;
+                    return Err(err);
+                }
+            };
 
             reporter.log_info(&format!(
                 "Restoring snapshot '{}' ({}) into target database...",
