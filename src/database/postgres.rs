@@ -475,13 +475,13 @@ impl DatabaseAdapter for PostgresAdapter {
 
         let table_rows = client
             .query(
-                "SELECT n.nspname, c.relname, pn.nspname, parent.relname,
+                "SELECT n.nspname, c.relname, parent_namespace.nspname, parent.relname,
                         pg_get_expr(c.relpartbound, c.oid), pg_get_partkeydef(c.oid)
                  FROM pg_class c
                  JOIN pg_namespace n ON n.oid = c.relnamespace
                  LEFT JOIN pg_inherits i ON i.inhrelid = c.oid AND c.relispartition
                  LEFT JOIN pg_class parent ON parent.oid = i.inhparent
-                 LEFT JOIN pg_namespace pn ON pn.oid = parent.relnamespace
+                 LEFT JOIN pg_namespace parent_namespace ON parent_namespace.oid = parent.relnamespace
                  WHERE c.relkind IN ('r', 'p')
                    AND n.nspname NOT LIKE 'pg_%'
                    AND n.nspname != 'information_schema'
