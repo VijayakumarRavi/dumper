@@ -198,7 +198,7 @@ impl DatabaseAdapter for MysqlAdapter {
             let create_sql = format!("{};", show_row.1);
 
             let cols_query = format!(
-                "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = {} AND extra NOT LIKE '%GENERATED%' ORDER BY ordinal_position",
+                "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = {} AND extra NOT LIKE '%VIRTUAL GENERATED%' AND extra NOT LIKE '%STORED GENERATED%' AND extra NOT LIKE '%PERSISTENT GENERATED%' ORDER BY ordinal_position",
                 escape_mysql_string(table)
             );
             let col_names: Vec<String> =
@@ -582,7 +582,7 @@ impl DatabaseAdapter for MysqlAdapter {
                             Some(cols) => cols.clone(),
                             None => {
                                 let cols_query = format!(
-                                    "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = {} AND extra NOT LIKE '%GENERATED%' ORDER BY ordinal_position",
+                                    "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = {} AND extra NOT LIKE '%VIRTUAL GENERATED%' AND extra NOT LIKE '%STORED GENERATED%' AND extra NOT LIKE '%PERSISTENT GENERATED%' ORDER BY ordinal_position",
                                     escape_mysql_string(&d.table_name)
                                 );
                                 let cols: Vec<String> = conn
