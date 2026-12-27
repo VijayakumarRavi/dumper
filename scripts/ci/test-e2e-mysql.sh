@@ -82,6 +82,7 @@ INSERT INTO categories (code, name) VALUES
     ('ELEC', 'Electronics'),
     ('HOME', 'Home & Kitchen'),
     ('BOOK', 'Books');
+UPDATE categories SET created_at = '2001-02-03 04:05:06';
 
 INSERT INTO products (category_id, sku, title, price, stock, is_active, description) VALUES
     (1, 'ELEC-001', 'Wireless Headphones', 79.99, 50, 1, 'Noise cancelling over-ear headphones'),
@@ -99,7 +100,7 @@ EOSQL
 # 2. Export BEFORE snapshots
 echo "--> Exporting BEFORE state..."
 run_sql -N -s -e \
-    "SELECT category_id, code, name FROM categories ORDER BY category_id;" > "$WORKDIR/categories_before.tsv"
+    "SELECT category_id, code, name, created_at FROM categories ORDER BY category_id;" > "$WORKDIR/categories_before.tsv"
 
 run_sql -N -s -e \
     "SELECT product_id, category_id, sku, title, price, stock, is_active, description FROM products ORDER BY product_id;" > "$WORKDIR/products_before.tsv"
@@ -141,7 +142,7 @@ fi
 # 6. Export AFTER snapshots
 echo "--> Exporting AFTER state and verifying..."
 run_sql -N -s -e \
-    "SELECT category_id, code, name FROM categories ORDER BY category_id;" > "$WORKDIR/categories_after.tsv"
+    "SELECT category_id, code, name, created_at FROM categories ORDER BY category_id;" > "$WORKDIR/categories_after.tsv"
 
 run_sql -N -s -e \
     "SELECT product_id, category_id, sku, title, price, stock, is_active, description FROM products ORDER BY product_id;" > "$WORKDIR/products_after.tsv"
