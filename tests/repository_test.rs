@@ -46,8 +46,8 @@ async fn test_full_repository_lifecycle_and_deduplication() {
         engine: "postgresql".into(),
         database: "production".into(),
         server_version: "17.4".into(),
-        started_at: chrono::Utc::now(),
-        completed_at: chrono::Utc::now(),
+        started_at: jiff::Timestamp::now(),
+        completed_at: jiff::Timestamp::now(),
         duration_seconds: 2,
         logical_bytes: (block_a.len() + block_b.len()) as u64,
         stored_bytes: ref_a1.stored_size + ref_b1.stored_size,
@@ -90,8 +90,8 @@ async fn test_full_repository_lifecycle_and_deduplication() {
         engine: "postgresql".into(),
         database: "production".into(),
         server_version: "17.4".into(),
-        started_at: chrono::Utc::now(),
-        completed_at: chrono::Utc::now(),
+        started_at: jiff::Timestamp::now(),
+        completed_at: jiff::Timestamp::now(),
         duration_seconds: 1,
         logical_bytes: (block_a.len() + block_c.len()) as u64,
         stored_bytes: ref_c2.stored_size,
@@ -162,8 +162,8 @@ async fn test_prune_safety_on_corrupt_or_unreadable_snapshot() {
         engine: "postgresql".into(),
         database: "prod".into(),
         server_version: "17".into(),
-        started_at: chrono::Utc::now(),
-        completed_at: chrono::Utc::now(),
+        started_at: jiff::Timestamp::now(),
+        completed_at: jiff::Timestamp::now(),
         duration_seconds: 1,
         logical_bytes: block.len() as u64,
         stored_bytes: blob_ref.stored_size,
@@ -188,6 +188,22 @@ async fn test_prune_safety_on_corrupt_or_unreadable_snapshot() {
 
     let found_by_full_id = engine.find_snapshot("snap_valid_full").await.unwrap();
     assert_eq!(found_by_full_id.id, "snap_valid");
+
+    let mut sibling = snap.clone();
+    sibling.id = "snap_variant".into();
+    sibling.full_id = "snap_valid_full_other".into();
+    engine.commit_snapshot(&sibling).await.unwrap();
+
+    let err = engine.find_snapshot("snap_va").await.unwrap_err();
+    assert!(err.to_string().contains("ambiguous"));
+    assert_eq!(
+        engine.find_snapshot("snap_var").await.unwrap().id,
+        sibling.id
+    );
+    assert_eq!(
+        engine.find_snapshot("snap_valid_full").await.unwrap().id,
+        snap.id
+    );
 
     // prune() MUST abort with an error and must NOT delete any blobs!
     let prune_res = engine.prune().await;
@@ -290,8 +306,8 @@ async fn test_prune_does_not_download_blob_payloads() {
         engine: "test".into(),
         database: "test".into(),
         server_version: "1.0".into(),
-        started_at: chrono::Utc::now(),
-        completed_at: chrono::Utc::now(),
+        started_at: jiff::Timestamp::now(),
+        completed_at: jiff::Timestamp::now(),
         duration_seconds: 1,
         logical_bytes: 100,
         stored_bytes: 100,
@@ -390,7 +406,6 @@ async fn test_abandoned_temp_files_cleanup_and_detection() {
 
 #[tokio::test]
 async fn test_forget_retention_policy_keep_hourly_lifecycle() {
-    use chrono::{TimeZone, Utc};
     use dumper::cli::ForgetArgs;
     use dumper::retention::evaluate_retention;
 
@@ -410,9 +425,9 @@ async fn test_forget_retention_policy_keep_hourly_lifecycle() {
     // Create 3 snapshots across different hours:
     // hour 14, hour 13, hour 12
     let times = [
-        Utc.with_ymd_and_hms(2026, 9, 28, 14, 30, 0).unwrap(),
-        Utc.with_ymd_and_hms(2026, 9, 28, 13, 15, 0).unwrap(),
-        Utc.with_ymd_and_hms(2026, 9, 28, 12, 0, 0).unwrap(),
+        "2026-09-28T14:30:00Z".parse::<jiff::Timestamp>().unwrap(),
+        "2026-09-28T13:15:00Z".parse::<jiff::Timestamp>().unwrap(),
+        "2026-09-28T12:00:00Z".parse::<jiff::Timestamp>().unwrap(),
     ];
     let ids = ["snap0014", "snap0013", "snap0012"];
 
@@ -505,8 +520,8 @@ async fn test_repository_check_handles_nonce_starting_with_json_brace_and_legacy
         engine: "postgresql".into(),
         database: "brace_db".into(),
         server_version: "16".into(),
-        started_at: chrono::Utc::now(),
-        completed_at: chrono::Utc::now(),
+        started_at: jiff::Timestamp::now(),
+        completed_at: jiff::Timestamp::now(),
         duration_seconds: 1,
         logical_bytes: chunk.len() as u64,
         stored_bytes: blob_ref.stored_size,
@@ -541,8 +556,8 @@ async fn test_repository_check_handles_nonce_starting_with_json_brace_and_legacy
         engine: "postgresql".into(),
         database: "leg_db".into(),
         server_version: "15".into(),
-        started_at: chrono::Utc::now() - chrono::Duration::hours(1),
-        completed_at: chrono::Utc::now() - chrono::Duration::hours(1),
+        started_at: jiff::Timestamp::now() - jiff::SignedDuration::from_secs(3600),
+        completed_at: jiff::Timestamp::now() - jiff::SignedDuration::from_secs(3600),
         duration_seconds: 1,
         logical_bytes: chunk.len() as u64,
         stored_bytes: blob_ref.stored_size,

@@ -222,6 +222,12 @@ impl<B: StorageBackend> RepositoryEngine<B> {
     /// known snapshot files. Unparseable/corrupted snapshot files during search do not
     /// prevent finding a valid snapshot (SEC-07).
     pub async fn find_snapshot(&self, id_query: &str) -> Result<SnapshotMetadata, DumperError> {
+        if id_query.is_empty() {
+            return Err(DumperError::Repository(
+                "Snapshot ID cannot be empty".into(),
+            ));
+        }
+
         // 1. Direct path lookup: if id_query is an exact snapshot ID
         let direct_path = SnapshotMetadata::snapshot_path(id_query);
         if self
@@ -237,30 +243,40 @@ impl<B: StorageBackend> RepositoryEngine<B> {
                     direct_path, e
                 ))
             })?;
-            if snapshot.id == id_query
-                || snapshot.id.starts_with(id_query)
-                || snapshot.full_id == id_query
-                || snapshot.full_id.starts_with(id_query)
-            {
+            if snapshot.id == id_query {
                 return Ok(snapshot);
             }
         }
 
-        // 2. Search all snapshot keys by prefix or full ID, ignoring corrupt files so they
-        // don't cause a Denial of Service for valid restores.
+        // Exact full IDs take precedence over prefixes. Ignore corrupt metadata
+        // so a damaged snapshot does not prevent access to healthy snapshots.
         let keys = self.backend.list_objects("snapshots").await?;
+        let mut prefix_match = None;
+        let mut ambiguous = false;
         for key in keys {
             if let Ok(data) = self.backend.get_object(&key).await {
                 if let Ok(s) = self.decode_snapshot_data(&data) {
-                    if s.id == id_query
-                        || s.id.starts_with(id_query)
-                        || s.full_id == id_query
-                        || s.full_id.starts_with(id_query)
-                    {
+                    if s.id == id_query || s.full_id == id_query {
                         return Ok(s);
+                    }
+                    if s.id.starts_with(id_query) || s.full_id.starts_with(id_query) {
+                        if prefix_match.is_some() {
+                            ambiguous = true;
+                        } else {
+                            prefix_match = Some(s);
+                        }
                     }
                 }
             }
+        }
+        if ambiguous {
+            return Err(DumperError::Repository(format!(
+                "Snapshot prefix '{}' is ambiguous; use a full snapshot ID",
+                id_query
+            )));
+        }
+        if let Some(snapshot) = prefix_match {
+            return Ok(snapshot);
         }
         Err(DumperError::Repository(format!(
             "Snapshot '{}' not found in repository",
@@ -411,8 +427,8 @@ mod tests {
             engine: "postgresql".into(),
             database: "app_db".into(),
             server_version: "17.0".into(),
-            started_at: chrono::Utc::now(),
-            completed_at: chrono::Utc::now(),
+            started_at: jiff::Timestamp::now(),
+            completed_at: jiff::Timestamp::now(),
             duration_seconds: 1,
             logical_bytes: chunk1.len() as u64,
             stored_bytes: ref1.stored_size,
@@ -484,8 +500,8 @@ mod tests {
             engine: "postgresql".into(),
             database: "test_db".into(),
             server_version: "16".into(),
-            started_at: chrono::Utc::now(),
-            completed_at: chrono::Utc::now(),
+            started_at: jiff::Timestamp::now(),
+            completed_at: jiff::Timestamp::now(),
             duration_seconds: 5,
             logical_bytes: 1024,
             stored_bytes: 512,
@@ -556,8 +572,8 @@ mod tests {
             engine: "mysql".into(),
             database: "legacy_db".into(),
             server_version: "8.0".into(),
-            started_at: chrono::Utc::now(),
-            completed_at: chrono::Utc::now(),
+            started_at: jiff::Timestamp::now(),
+            completed_at: jiff::Timestamp::now(),
             duration_seconds: 10,
             logical_bytes: 2048,
             stored_bytes: 1024,
