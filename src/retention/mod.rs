@@ -1,6 +1,5 @@
 use crate::cli::ForgetArgs;
 use crate::repository::snapshot::SnapshotMetadata;
-use chrono::Datelike;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub struct RetentionPlan<'a> {
@@ -81,7 +80,11 @@ pub fn evaluate_retention<'a>(
         if let Some(n) = policy.keep_hourly {
             let mut seen_hours = BTreeSet::new();
             for s in &group_snapshots {
-                let hour_key = s.started_at.format("%Y-%m-%d %H").to_string();
+                let hour_key = s
+                    .started_at
+                    .to_zoned(jiff::tz::TimeZone::UTC)
+                    .strftime("%Y-%m-%d %H")
+                    .to_string();
                 if seen_hours.len() < n && seen_hours.insert(hour_key) {
                     kept_ids.insert(s.id.clone());
                 }
@@ -92,7 +95,11 @@ pub fn evaluate_retention<'a>(
         if let Some(n) = policy.keep_daily {
             let mut seen_days = BTreeSet::new();
             for s in &group_snapshots {
-                let day_key = s.started_at.format("%Y-%m-%d").to_string();
+                let day_key = s
+                    .started_at
+                    .to_zoned(jiff::tz::TimeZone::UTC)
+                    .strftime("%Y-%m-%d")
+                    .to_string();
                 if seen_days.len() < n && seen_days.insert(day_key) {
                     kept_ids.insert(s.id.clone());
                 }
@@ -103,11 +110,11 @@ pub fn evaluate_retention<'a>(
         if let Some(n) = policy.keep_weekly {
             let mut seen_weeks = BTreeSet::new();
             for s in &group_snapshots {
-                let week_key = format!(
-                    "{}-W{:02}",
-                    s.started_at.year(),
-                    s.started_at.iso_week().week()
-                );
+                let week_key = s
+                    .started_at
+                    .to_zoned(jiff::tz::TimeZone::UTC)
+                    .strftime("%Y-W%V")
+                    .to_string();
                 if seen_weeks.len() < n && seen_weeks.insert(week_key) {
                     kept_ids.insert(s.id.clone());
                 }
@@ -118,7 +125,11 @@ pub fn evaluate_retention<'a>(
         if let Some(n) = policy.keep_monthly {
             let mut seen_months = BTreeSet::new();
             for s in &group_snapshots {
-                let month_key = s.started_at.format("%Y-%m").to_string();
+                let month_key = s
+                    .started_at
+                    .to_zoned(jiff::tz::TimeZone::UTC)
+                    .strftime("%Y-%m")
+                    .to_string();
                 if seen_months.len() < n && seen_months.insert(month_key) {
                     kept_ids.insert(s.id.clone());
                 }
@@ -143,14 +154,13 @@ pub fn evaluate_retention<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, Duration, TimeZone, Utc};
 
     fn make_snapshot_at(
         id: &str,
         db: &str,
         engine: &str,
         tag: Option<&str>,
-        time: DateTime<Utc>,
+        time: jiff::Timestamp,
     ) -> SnapshotMetadata {
         SnapshotMetadata {
             id: id.into(),
@@ -180,7 +190,13 @@ mod tests {
         tag: Option<&str>,
         age_days: i64,
     ) -> SnapshotMetadata {
-        make_snapshot_at(id, db, engine, tag, Utc::now() - Duration::days(age_days))
+        make_snapshot_at(
+            id,
+            db,
+            engine,
+            tag,
+            jiff::Timestamp::now() - jiff::SignedDuration::from_secs(age_days * 86400),
+        )
     }
 
     #[test]
@@ -212,10 +228,10 @@ mod tests {
 
     #[test]
     fn test_keep_hourly_basic() {
-        let t1 = Utc.with_ymd_and_hms(2026, 9, 28, 10, 0, 0).unwrap();
-        let t2 = Utc.with_ymd_and_hms(2026, 9, 28, 11, 0, 0).unwrap();
-        let t3 = Utc.with_ymd_and_hms(2026, 9, 28, 12, 0, 0).unwrap();
-        let t4 = Utc.with_ymd_and_hms(2026, 9, 28, 13, 0, 0).unwrap();
+        let t1 = "2026-09-28T10:00:00Z".parse::<jiff::Timestamp>().unwrap();
+        let t2 = "2026-09-28T11:00:00Z".parse::<jiff::Timestamp>().unwrap();
+        let t3 = "2026-09-28T12:00:00Z".parse::<jiff::Timestamp>().unwrap();
+        let t4 = "2026-09-28T13:00:00Z".parse::<jiff::Timestamp>().unwrap();
 
         let s1 = make_snapshot_at("s1", "test", "postgresql", None, t1);
         let s2 = make_snapshot_at("s2", "test", "postgresql", None, t2);
@@ -248,15 +264,15 @@ mod tests {
     #[test]
     fn test_keep_hourly_multiple_in_same_hour() {
         // Hour 14 has two snapshots: 14:10 and 14:40
-        let t_14_early = Utc.with_ymd_and_hms(2026, 9, 28, 14, 10, 0).unwrap();
-        let t_14_late = Utc.with_ymd_and_hms(2026, 9, 28, 14, 40, 0).unwrap();
+        let t_14_early = "2026-09-28T14:10:00Z".parse::<jiff::Timestamp>().unwrap();
+        let t_14_late = "2026-09-28T14:40:00Z".parse::<jiff::Timestamp>().unwrap();
 
         // Hour 13 has two snapshots: 13:15 and 13:50
-        let t_13_early = Utc.with_ymd_and_hms(2026, 9, 28, 13, 15, 0).unwrap();
-        let t_13_late = Utc.with_ymd_and_hms(2026, 9, 28, 13, 50, 0).unwrap();
+        let t_13_early = "2026-09-28T13:15:00Z".parse::<jiff::Timestamp>().unwrap();
+        let t_13_late = "2026-09-28T13:50:00Z".parse::<jiff::Timestamp>().unwrap();
 
         // Hour 12 has one snapshot: 12:00
-        let t_12 = Utc.with_ymd_and_hms(2026, 9, 28, 12, 0, 0).unwrap();
+        let t_12 = "2026-09-28T12:00:00Z".parse::<jiff::Timestamp>().unwrap();
 
         let s_14_early = make_snapshot_at("s_14_early", "test", "postgresql", None, t_14_early);
         let s_14_late = make_snapshot_at("s_14_late", "test", "postgresql", None, t_14_late);
@@ -310,9 +326,9 @@ mod tests {
 
     #[test]
     fn test_keep_hourly_combined_with_keep_last() {
-        let t_14_early = Utc.with_ymd_and_hms(2026, 9, 28, 14, 10, 0).unwrap();
-        let t_14_late = Utc.with_ymd_and_hms(2026, 9, 28, 14, 40, 0).unwrap();
-        let t_13 = Utc.with_ymd_and_hms(2026, 9, 28, 13, 0, 0).unwrap();
+        let t_14_early = "2026-09-28T14:10:00Z".parse::<jiff::Timestamp>().unwrap();
+        let t_14_late = "2026-09-28T14:40:00Z".parse::<jiff::Timestamp>().unwrap();
+        let t_13 = "2026-09-28T13:00:00Z".parse::<jiff::Timestamp>().unwrap();
 
         let s1 = make_snapshot_at("s1", "test", "postgresql", None, t_14_late);
         let s2 = make_snapshot_at("s2", "test", "postgresql", None, t_14_early);
@@ -342,13 +358,13 @@ mod tests {
     #[test]
     fn test_keep_hourly_combined_with_keep_daily() {
         // Day 1
-        let d1_morning = Utc.with_ymd_and_hms(2026, 9, 27, 10, 0, 0).unwrap();
-        let d1_evening = Utc.with_ymd_and_hms(2026, 9, 27, 18, 0, 0).unwrap();
+        let d1_morning = "2026-09-27T10:00:00Z".parse::<jiff::Timestamp>().unwrap();
+        let d1_evening = "2026-09-27T18:00:00Z".parse::<jiff::Timestamp>().unwrap();
 
         // Day 2
-        let d2_h8 = Utc.with_ymd_and_hms(2026, 9, 28, 8, 0, 0).unwrap();
-        let d2_h9 = Utc.with_ymd_and_hms(2026, 9, 28, 9, 0, 0).unwrap();
-        let d2_h10 = Utc.with_ymd_and_hms(2026, 9, 28, 10, 0, 0).unwrap();
+        let d2_h8 = "2026-09-28T08:00:00Z".parse::<jiff::Timestamp>().unwrap();
+        let d2_h9 = "2026-09-28T09:00:00Z".parse::<jiff::Timestamp>().unwrap();
+        let d2_h10 = "2026-09-28T10:00:00Z".parse::<jiff::Timestamp>().unwrap();
 
         let s_d1_m = make_snapshot_at("d1_m", "test", "postgresql", None, d1_morning);
         let s_d1_e = make_snapshot_at("d1_e", "test", "postgresql", None, d1_evening);

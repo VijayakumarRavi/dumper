@@ -1,6 +1,5 @@
 use crate::error::DumperError;
 use crate::repository::backend::StorageBackend;
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
@@ -26,9 +25,9 @@ pub struct LockInfo {
     pub lock_type: LockType,
     pub hostname: String,
     pub pid: u32,
-    pub created_at: DateTime<Utc>,
+    pub created_at: jiff::Timestamp,
     #[serde(default)]
-    pub last_heartbeat: Option<DateTime<Utc>>,
+    pub last_heartbeat: Option<jiff::Timestamp>,
 }
 
 pub struct RepositoryLock {
@@ -128,7 +127,7 @@ impl RepositoryLock {
             interval.tick().await; // Initial tick completes immediately
             loop {
                 interval.tick().await;
-                hb_info.last_heartbeat = Some(Utc::now());
+                hb_info.last_heartbeat = Some(jiff::Timestamp::now());
                 if let Ok(data) = serde_json::to_vec(&hb_info) {
                     let _ = hb_backend.put_object(&hb_path, &data).await;
                 }
@@ -174,7 +173,7 @@ impl RepositoryLock {
         let lock_id = hex::encode(rand::random::<[u8; 8]>());
         let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".to_string());
         let pid = std::process::id();
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
 
         let info = LockInfo {
             lock_id: lock_id.clone(),
@@ -243,14 +242,19 @@ impl RepositoryLock {
     ) -> Result<Vec<LockInfo>, DumperError> {
         let keys = backend.list_objects("locks").await?;
         let mut active = Vec::new();
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
 
         for key in keys {
             if let Ok(data) = backend.get_object(&key).await {
                 if let Ok(info) = serde_json::from_slice::<LockInfo>(&data) {
                     let is_active = match info.last_heartbeat {
-                        Some(hb) => now.signed_duration_since(hb) < Duration::minutes(15),
-                        None => now.signed_duration_since(info.created_at) < Duration::hours(2),
+                        Some(hb) => {
+                            now.duration_since(hb) < jiff::SignedDuration::from_secs(15 * 60)
+                        }
+                        None => {
+                            now.duration_since(info.created_at)
+                                < jiff::SignedDuration::from_secs(2 * 3600)
+                        }
                     };
                     if is_active {
                         active.push(info);
@@ -268,16 +272,19 @@ impl RepositoryLock {
     ) -> Result<usize, DumperError> {
         let keys = backend.list_objects("locks").await?;
         let mut removed = 0;
-        let now = Utc::now();
+        let now = jiff::Timestamp::now();
 
         for key in keys {
             if let Ok(data) = backend.get_object(&key).await {
                 match serde_json::from_slice::<LockInfo>(&data) {
                     Ok(info) => {
                         let is_stale = match info.last_heartbeat {
-                            Some(hb) => now.signed_duration_since(hb) >= Duration::minutes(15),
+                            Some(hb) => {
+                                now.duration_since(hb) >= jiff::SignedDuration::from_secs(15 * 60)
+                            }
                             None => {
-                                now.signed_duration_since(info.created_at) >= Duration::hours(2)
+                                now.duration_since(info.created_at)
+                                    >= jiff::SignedDuration::from_secs(2 * 3600)
                             }
                         };
                         if is_stale || force {
