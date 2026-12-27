@@ -1,7 +1,6 @@
 use crate::error::{sanitize_secrets, DumperError};
 use crate::repository::backend::StorageBackend;
 use crate::repository::s3::sigv4::SigV4Signer;
-use chrono::Utc;
 use rand::Rng;
 use reqwest::{Client, Method, Response, StatusCode};
 use std::collections::BTreeMap;
@@ -132,7 +131,7 @@ impl S3Client {
         let mut delay = Duration::from_millis(200);
 
         for attempt in 0..=max_retries {
-            let now = Utc::now();
+            let now = jiff::Timestamp::now();
             let canonical_uri = self.build_canonical_uri(key);
 
             let mut headers = BTreeMap::new();

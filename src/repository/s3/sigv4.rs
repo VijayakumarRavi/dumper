@@ -1,4 +1,3 @@
-use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -30,10 +29,11 @@ impl<'a> SigV4Signer<'a> {
         query_params: &BTreeMap<String, String>,
         headers: &BTreeMap<String, String>,
         payload: &[u8],
-        now: DateTime<Utc>,
+        now: jiff::Timestamp,
     ) -> (String, String, String) {
-        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-        let date_stamp = now.format("%Y%m%d").to_string();
+        let utc = now.to_zoned(jiff::tz::TimeZone::UTC);
+        let amz_date = utc.strftime("%Y%m%dT%H%M%SZ").to_string();
+        let date_stamp = utc.strftime("%Y%m%d").to_string();
 
         let payload_hash = hex::encode(Sha256::digest(payload));
 
@@ -152,7 +152,7 @@ mod tests {
             "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
             "us-east-1",
         );
-        let now = DateTime::from_timestamp(1369353600, 0).unwrap(); // 2013-05-24T00:00:00Z
+        let now = jiff::Timestamp::new(1369353600, 0).unwrap(); // 2013-05-24T00:00:00Z
         let mut headers = BTreeMap::new();
         headers.insert("host".into(), "examplebucket.s3.amazonaws.com".into());
 
@@ -176,7 +176,7 @@ mod tests {
             "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
             "us-east-1",
         );
-        let now = DateTime::from_timestamp(1369353600, 0).unwrap();
+        let now = jiff::Timestamp::new(1369353600, 0).unwrap();
         let mut headers = BTreeMap::new();
         headers.insert("host".into(), "examplebucket.s3.amazonaws.com".into());
 
