@@ -997,7 +997,8 @@ async fn test_postgres_view_dependency_order_restoration() {
                 "CREATE TABLE raw_data (id INT PRIMARY KEY, val TEXT);
                  INSERT INTO raw_data VALUES (1, 'hello'), (2, 'world');
                  CREATE VIEW z_base_view AS SELECT id, val FROM raw_data WHERE id > 0;
-                 CREATE VIEW a_dependent_view AS SELECT id, upper(val) AS uval FROM z_base_view;",
+                 CREATE FUNCTION z_upper(text) RETURNS text LANGUAGE SQL IMMUTABLE AS 'SELECT upper($1)';
+                 CREATE VIEW a_dependent_view AS SELECT id, z_upper(val) AS uval FROM z_base_view;",
             )
             .await
             .unwrap();
