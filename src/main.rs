@@ -152,7 +152,7 @@ async fn dispatch_engine_command<B: StorageBackend + 'static>(
 ) -> Result<(), DumperError> {
     match command {
         Commands::Backup(args) => {
-            let start_time = chrono::Utc::now();
+            let start_time = jiff::Timestamp::now();
             let mut lock = RepositoryLock::acquire(backend.clone(), LockType::Shared).await?;
 
             let db_adapter = AnyDatabaseAdapter::from_url(&args.database_url)?;
@@ -257,8 +257,9 @@ async fn dispatch_engine_command<B: StorageBackend + 'static>(
             let backup_stats = backup_res?;
             let (logical_bytes, _) = finish_res?;
 
-            let completed_time = chrono::Utc::now();
-            let duration_seconds = (completed_time - start_time).num_seconds().max(0) as u64;
+            let completed_time = jiff::Timestamp::now();
+            let duration_seconds =
+                completed_time.duration_since(start_time).as_secs().max(0) as u64;
 
             let snapshot = SnapshotMetadata {
                 id: snapshot_short_id.clone(),
@@ -337,11 +338,17 @@ async fn dispatch_engine_command<B: StorageBackend + 'static>(
                 println!("Server Version:    {}", snapshot.server_version);
                 println!(
                     "Started At:        {}",
-                    snapshot.started_at.with_timezone(&chrono::Local)
+                    snapshot
+                        .started_at
+                        .to_zoned(jiff::tz::TimeZone::system())
+                        .strftime("%F %T%.f %:z")
                 );
                 println!(
                     "Completed At:      {}",
-                    snapshot.completed_at.with_timezone(&chrono::Local)
+                    snapshot
+                        .completed_at
+                        .to_zoned(jiff::tz::TimeZone::system())
+                        .strftime("%F %T%.f %:z")
                 );
                 println!(
                     "Duration:          {}",
