@@ -1,3 +1,5 @@
+mod common;
+
 use dumper::cli::CompressionLevel;
 use dumper::repository::backend::StorageBackend;
 use dumper::repository::engine::RepositoryEngine;
@@ -191,7 +193,7 @@ async fn test_sigkill_during_s3_upload_crash_resilience() {
     let bucket = "sigkill-s3-test-bucket";
     let server = match TestGarageServer::start(bucket) {
         Some(s) => s,
-        None => return,
+        None => return common::skip_service("Garage"),
     };
 
     let s3_backend = Arc::new(
@@ -229,8 +231,8 @@ async fn test_sigkill_during_s3_upload_crash_resilience() {
         engine: "postgresql".into(),
         database: "mydb".into(),
         server_version: "17.0".into(),
-        started_at: chrono::Utc::now(),
-        completed_at: chrono::Utc::now(),
+        started_at: jiff::Timestamp::now(),
+        completed_at: jiff::Timestamp::now(),
         duration_seconds: 1,
         logical_bytes: baseline_data.len() as u64,
         stored_bytes: ref_base.stored_size,
@@ -288,8 +290,8 @@ async fn test_sigkill_during_prune_safety() {
         engine: "mysql".into(),
         database: "mydb".into(),
         server_version: "8.0".into(),
-        started_at: chrono::Utc::now(),
-        completed_at: chrono::Utc::now(),
+        started_at: jiff::Timestamp::now(),
+        completed_at: jiff::Timestamp::now(),
         duration_seconds: 1,
         logical_bytes: data1.len() as u64,
         stored_bytes: ref1.stored_size,

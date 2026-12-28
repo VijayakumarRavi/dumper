@@ -1,6 +1,6 @@
 use crate::error::DumperError;
 use crate::repository::backend::StorageBackend;
-use chrono::{DateTime, Duration, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
@@ -26,9 +26,9 @@ pub struct LockInfo {
     pub lock_type: LockType,
     pub hostname: String,
     pub pid: u32,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     #[serde(default)]
-    pub last_heartbeat: Option<DateTime<Utc>>,
+    pub last_heartbeat: Option<Timestamp>,
 }
 
 pub struct RepositoryLock {
@@ -128,7 +128,7 @@ impl RepositoryLock {
             interval.tick().await; // Initial tick completes immediately
             loop {
                 interval.tick().await;
-                hb_info.last_heartbeat = Some(Utc::now());
+                hb_info.last_heartbeat = Some(Timestamp::now());
                 if let Ok(data) = serde_json::to_vec(&hb_info) {
                     let _ = hb_backend.put_object(&hb_path, &data).await;
                 }
@@ -174,7 +174,7 @@ impl RepositoryLock {
         let lock_id = hex::encode(rand::random::<[u8; 8]>());
         let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".to_string());
         let pid = std::process::id();
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let info = LockInfo {
             lock_id: lock_id.clone(),
@@ -192,29 +192,24 @@ impl RepositoryLock {
         // Phase 2: Verify lock acquisition
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-        let verify_locks = Self::list_active_locks(backend).await?;
-        for existing in &verify_locks {
-            if existing.lock_id == lock_id {
-                continue;
+        let verify_locks = match Self::list_active_locks(backend).await {
+            Ok(locks) => locks,
+            Err(err) => {
+                backend.delete_object(&path).await?;
+                return Err(err);
             }
-
-            let is_conflict = match lock_type {
-                LockType::Exclusive => true,
-                LockType::Shared => existing.lock_type == LockType::Exclusive,
-            };
-
-            if is_conflict {
-                // Yield to older locks or same timestamp but lower lock ID (tie-breaker)
-                if existing.created_at < info.created_at
-                    || (existing.created_at == info.created_at && existing.lock_id < info.lock_id)
-                {
-                    let _ = backend.delete_object(&path).await;
-                    return Err(DumperError::Repository(format!(
-                        "Concurrent lock acquisition detected. Yielded to lock by {} (pid: {})",
-                        existing.hostname, existing.pid
-                    )));
-                }
-            }
+        };
+        // Creation timestamps cannot establish acquisition order across hosts.
+        if !verify_locks.iter().any(|l| l.lock_id == lock_id)
+            || verify_locks.iter().any(|l| {
+                l.lock_id != lock_id
+                    && (lock_type == LockType::Exclusive || l.lock_type == LockType::Exclusive)
+            })
+        {
+            backend.delete_object(&path).await?;
+            return Err(DumperError::Repository(
+                "Concurrent lock acquisition or lock lost".into(),
+            ));
         }
 
         Ok(Self { info, path })
@@ -243,19 +238,19 @@ impl RepositoryLock {
     ) -> Result<Vec<LockInfo>, DumperError> {
         let keys = backend.list_objects("locks").await?;
         let mut active = Vec::new();
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         for key in keys {
-            if let Ok(data) = backend.get_object(&key).await {
-                if let Ok(info) = serde_json::from_slice::<LockInfo>(&data) {
-                    let is_active = match info.last_heartbeat {
-                        Some(hb) => now.signed_duration_since(hb) < Duration::minutes(15),
-                        None => now.signed_duration_since(info.created_at) < Duration::hours(2),
-                    };
-                    if is_active {
-                        active.push(info);
-                    }
-                }
+            let data = backend.get_object(&key).await?;
+            let info: LockInfo = serde_json::from_slice(&data).map_err(|err| {
+                DumperError::Repository(format!("Invalid repository lock '{key}': {err}"))
+            })?;
+            let is_active = match info.last_heartbeat {
+                Some(hb) => now.duration_since(hb) < jiff::SignedDuration::from_mins(15),
+                None => now.duration_since(info.created_at) < jiff::SignedDuration::from_hours(2),
+            };
+            if is_active {
+                active.push(info);
             }
         }
 
@@ -268,33 +263,36 @@ impl RepositoryLock {
     ) -> Result<usize, DumperError> {
         let keys = backend.list_objects("locks").await?;
         let mut removed = 0;
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         for key in keys {
             if let Ok(data) = backend.get_object(&key).await {
                 match serde_json::from_slice::<LockInfo>(&data) {
                     Ok(info) => {
                         let is_stale = match info.last_heartbeat {
-                            Some(hb) => now.signed_duration_since(hb) >= Duration::minutes(15),
+                            Some(hb) => {
+                                now.duration_since(hb) >= jiff::SignedDuration::from_mins(15)
+                            }
                             None => {
-                                now.signed_duration_since(info.created_at) >= Duration::hours(2)
+                                now.duration_since(info.created_at)
+                                    >= jiff::SignedDuration::from_hours(2)
                             }
                         };
                         if is_stale || force {
-                            let _ = backend.delete_object(&key).await;
+                            backend.delete_object(&key).await?;
                             removed += 1;
                         }
                     }
                     Err(_) => {
                         // Corrupted lock file: if --force is requested, remove it
                         if force {
-                            let _ = backend.delete_object(&key).await;
+                            backend.delete_object(&key).await?;
                             removed += 1;
                         }
                     }
                 }
             } else if force {
-                let _ = backend.delete_object(&key).await;
+                backend.delete_object(&key).await?;
                 removed += 1;
             }
         }

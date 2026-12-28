@@ -1,3 +1,5 @@
+mod common;
+
 use dumper::cli::CompressionLevel;
 use dumper::repository::backend::StorageBackend;
 use dumper::repository::engine::RepositoryEngine;
@@ -198,10 +200,7 @@ async fn test_garage_s3_backup_restore_roundtrip_and_deduplication() {
     let bucket = "dumper-test-bucket";
     let server = match TestGarageServer::start(bucket) {
         Some(s) => s,
-        None => {
-            eprintln!("Garage not available or failed to start, skipping test.");
-            return;
-        }
+        None => return common::skip_service("Garage"),
     };
 
     let s3_backend = Arc::new(
@@ -260,8 +259,8 @@ async fn test_garage_s3_backup_restore_roundtrip_and_deduplication() {
         engine: "postgresql".into(),
         database: "prod_db".into(),
         server_version: "17.2".into(),
-        started_at: chrono::Utc::now(),
-        completed_at: chrono::Utc::now(),
+        started_at: jiff::Timestamp::now(),
+        completed_at: jiff::Timestamp::now(),
         duration_seconds: 1,
         logical_bytes: (block1.len() + block2.len()) as u64,
         stored_bytes: ref1.stored_size + ref2.stored_size,
@@ -295,7 +294,7 @@ async fn test_s3_403_forbidden_rejection_no_retry() {
     let bucket = "dumper-auth-test-bucket";
     let server = match TestGarageServer::start(bucket) {
         Some(s) => s,
-        None => return,
+        None => return common::skip_service("Garage"),
     };
 
     // Client with intentionally WRONG secret key
@@ -338,7 +337,7 @@ async fn test_s3_404_not_found() {
     let bucket = "dumper-404-test-bucket";
     let server = match TestGarageServer::start(bucket) {
         Some(s) => s,
-        None => return,
+        None => return common::skip_service("Garage"),
     };
 
     let client = S3Client::new(
@@ -419,7 +418,7 @@ async fn test_s3_missing_blob_and_corrupt_snapshot_detection() {
     let bucket = "dumper-corrupt-test-bucket";
     let server = match TestGarageServer::start(bucket) {
         Some(s) => s,
-        None => return,
+        None => return common::skip_service("Garage"),
     };
 
     let s3_backend = Arc::new(
@@ -456,8 +455,8 @@ async fn test_s3_missing_blob_and_corrupt_snapshot_detection() {
         engine: "postgresql".into(),
         database: "mydb".into(),
         server_version: "17.0".into(),
-        started_at: chrono::Utc::now(),
-        completed_at: chrono::Utc::now(),
+        started_at: jiff::Timestamp::now(),
+        completed_at: jiff::Timestamp::now(),
         duration_seconds: 1,
         logical_bytes: block.len() as u64,
         stored_bytes: blob_ref.stored_size,
@@ -531,8 +530,8 @@ async fn test_repository_large_object_count() {
         engine: "mysql".into(),
         database: "large_db".into(),
         server_version: "8.0".into(),
-        started_at: chrono::Utc::now(),
-        completed_at: chrono::Utc::now(),
+        started_at: jiff::Timestamp::now(),
+        completed_at: jiff::Timestamp::now(),
         duration_seconds: 1,
         logical_bytes: 5000,
         stored_bytes: 10000,
@@ -592,8 +591,8 @@ async fn test_repository_large_object_count_1000_blobs() {
         engine: "postgres".into(),
         database: "large_catalog".into(),
         server_version: "16.0".into(),
-        started_at: chrono::Utc::now(),
-        completed_at: chrono::Utc::now(),
+        started_at: jiff::Timestamp::now(),
+        completed_at: jiff::Timestamp::now(),
         duration_seconds: 2,
         logical_bytes: 50000,
         stored_bytes: 100000,
@@ -614,8 +613,8 @@ async fn test_repository_large_object_count_1000_blobs() {
         engine: "postgres".into(),
         database: "large_catalog".into(),
         server_version: "16.0".into(),
-        started_at: chrono::Utc::now(),
-        completed_at: chrono::Utc::now(),
+        started_at: jiff::Timestamp::now(),
+        completed_at: jiff::Timestamp::now(),
         duration_seconds: 1,
         logical_bytes: 25000,
         stored_bytes: 50000,

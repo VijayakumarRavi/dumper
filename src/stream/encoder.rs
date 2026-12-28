@@ -122,6 +122,7 @@ impl<W: AsyncWrite + Unpin + Send> StreamEncoder<W> {
     }
 
     pub async fn finish(mut self) -> Result<(u64, String), DumperError> {
+        self.ensure_magic().await?;
         let hash_hex = hex::encode(self.hasher.clone().finalize());
         let trailer = StreamTrailer {
             total_records: self.record_count,

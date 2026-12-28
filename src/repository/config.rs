@@ -1,6 +1,6 @@
 use crate::crypto::envelope::KeyEnvelope;
 use crate::error::DumperError;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 pub const REPO_FORMAT_VERSION: u32 = 1;
@@ -10,7 +10,7 @@ pub const CONFIG_FILE_PATH: &str = "config";
 pub struct RepositoryConfig {
     pub format_version: u32,
     pub repository_id: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub envelope: KeyEnvelope,
 }
 
@@ -22,7 +22,7 @@ impl RepositoryConfig {
         let config = Self {
             format_version: REPO_FORMAT_VERSION,
             repository_id,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             envelope,
         };
 

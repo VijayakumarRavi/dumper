@@ -1,13 +1,13 @@
 use crate::repository::snapshot::SnapshotMetadata;
 use crate::ui::progress::format_bytes;
-use chrono::{DateTime, Local, Utc};
+use jiff::Timestamp;
 
 /// Format a UTC DateTime in the system's local timezone if available,
 /// falling back to UTC if the system timezone cannot be determined.
-pub fn format_snapshot_date(utc_time: &DateTime<Utc>) -> String {
+pub fn format_snapshot_date(utc_time: &Timestamp) -> String {
     utc_time
-        .with_timezone(&Local)
-        .format("%Y-%m-%d %H:%M:%S")
+        .to_zoned(jiff::tz::TimeZone::system())
+        .strftime("%Y-%m-%d %H:%M:%S")
         .to_string()
 }
 
@@ -48,9 +48,8 @@ pub fn format_snapshots_table(snapshots: &[SnapshotMetadata]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
-    fn make_test_snapshot(id: &str, started_at: DateTime<Utc>) -> SnapshotMetadata {
+    fn make_test_snapshot(id: &str, started_at: Timestamp) -> SnapshotMetadata {
         SnapshotMetadata {
             id: id.to_string(),
             full_id: "0123456789abcdef0123456789abcdef".into(),
@@ -74,16 +73,16 @@ mod tests {
 
     #[test]
     fn test_format_snapshot_date_produces_standard_length() {
-        let utc_dt = Utc.with_ymd_and_hms(2026, 9, 29, 3, 31, 2).unwrap();
+        let utc_dt = "2026-09-29T03:31:02Z".parse().unwrap();
         let formatted = format_snapshot_date(&utc_dt);
         // Formatted date string should always be YYYY-MM-DD HH:MM:SS (19 chars)
         assert_eq!(formatted.len(), 19);
-        assert!(chrono::NaiveDateTime::parse_from_str(&formatted, "%Y-%m-%d %H:%M:%S").is_ok());
+        assert!(jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S", &formatted).is_ok());
     }
 
     #[test]
     fn test_snapshots_table_column_alignment() {
-        let utc_dt = Utc.with_ymd_and_hms(2026, 9, 29, 3, 31, 2).unwrap();
+        let utc_dt = "2026-09-29T03:31:02Z".parse().unwrap();
         let s1 = make_test_snapshot("aeac215a407add9e", utc_dt);
         let mut s2 = make_test_snapshot("1cef59a82f9528e7", utc_dt);
         s2.engine = "mysql".into();

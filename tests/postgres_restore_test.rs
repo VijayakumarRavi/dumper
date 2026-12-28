@@ -1,3 +1,5 @@
+mod common;
+
 use dumper::database::postgres::PostgresAdapter;
 use dumper::database::{DatabaseAdapter, RestoreOptions};
 use dumper::stream::decoder::StreamDecoder;
@@ -208,10 +210,7 @@ async fn test_postgres_restore_propagates_postdata_error() {
     let _test_guard = PG_TEST_MUTEX.lock().await;
     let pg = match TestPgServer::start() {
         Some(server) => server,
-        None => {
-            eprintln!("PostgreSQL not available or failed to start, skipping test.");
-            return;
-        }
+        None => return common::skip_service("PostgreSQL"),
     };
 
     let adapter = PostgresAdapter::new(&pg.url());
@@ -293,10 +292,7 @@ async fn test_postgres_custom_types_and_precision_preserved() {
     let _test_guard = PG_TEST_MUTEX.lock().await;
     let pg = match TestPgServer::start() {
         Some(server) => server,
-        None => {
-            eprintln!("PostgreSQL not available or failed to start, skipping test.");
-            return;
-        }
+        None => return common::skip_service("PostgreSQL"),
     };
 
     let adapter = PostgresAdapter::new(&pg.url());
@@ -420,10 +416,7 @@ async fn test_postgres_sequence_and_serial_restoration_roundtrip() {
     let _test_guard = PG_TEST_MUTEX.lock().await;
     let pg = match TestPgServer::start() {
         Some(server) => server,
-        None => {
-            eprintln!("PostgreSQL not available or failed to start, skipping test.");
-            return;
-        }
+        None => return common::skip_service("PostgreSQL"),
     };
 
     let adapter = PostgresAdapter::new(&pg.url());
@@ -526,10 +519,7 @@ async fn test_postgres_restore_target_database_override() {
     let _test_guard = PG_TEST_MUTEX.lock().await;
     let pg = match TestPgServer::start() {
         Some(server) => server,
-        None => {
-            eprintln!("PostgreSQL not available or failed to start, skipping test.");
-            return;
-        }
+        None => return common::skip_service("PostgreSQL"),
     };
 
     assert!(pg.createdb("staging_db"), "Failed to create staging_db");
@@ -640,7 +630,7 @@ async fn test_postgres_tls_rejection_on_sslmode_require() {
             if is_initdb_available {
                 panic!("initdb is available but TestPgServer::start() failed");
             }
-            eprintln!("PostgreSQL not available or failed to start, skipping test.");
+            common::skip_service("PostgreSQL");
             return;
         }
     };
@@ -696,7 +686,7 @@ async fn test_postgres_tls_success_roundtrip() {
                     err
                 );
             } else {
-                eprintln!("PostgreSQL not installed, skipping test.");
+                common::skip_service("PostgreSQL");
                 return;
             }
         }
@@ -850,7 +840,7 @@ async fn test_postgres_concurrent_write_consistency() {
     let _test_guard = PG_TEST_MUTEX.lock().await;
     let pg = match TestPgServer::start() {
         Some(server) => server,
-        None => return,
+        None => return common::skip_service("PostgreSQL"),
     };
 
     let target_db = "concurrent_tx_db";
@@ -962,15 +952,60 @@ async fn test_postgres_concurrent_write_consistency() {
 }
 
 #[tokio::test]
+async fn test_postgres_identity_roundtrip() {
+    let _guard = PG_TEST_MUTEX.lock().await;
+    let Some(pg) = TestPgServer::start() else {
+        common::skip_service("PostgreSQL");
+        return;
+    };
+    let url = format!("postgres://postgres@127.0.0.1:{}/postgres", pg.port);
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    client.batch_execute("CREATE TABLE widgets (id integer GENERATED ALWAYS AS IDENTITY (START WITH 10 INCREMENT BY 5), label text);
+INSERT INTO widgets (label) VALUES ('one'), ('two');").await.unwrap();
+
+    let adapter = PostgresAdapter::new(&url);
+    let mut bytes = Vec::new();
+    let mut encoder = StreamEncoder::new(&mut bytes);
+    adapter.backup(&mut encoder).await.unwrap();
+    encoder.finish().await.unwrap();
+    client
+        .batch_execute("DROP TABLE widgets CASCADE")
+        .await
+        .unwrap();
+
+    let mut decoder = StreamDecoder::new(&bytes[..]);
+    adapter
+        .restore(
+            &mut decoder,
+            &RestoreOptions {
+                target_database_override: None,
+                drop_existing: false,
+                single_transaction: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let row = client
+        .query_one(
+            "INSERT INTO widgets (label) VALUES ('three') RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), 20);
+}
+
+#[tokio::test]
 async fn test_postgres_view_dependency_order_restoration() {
     let _guard = PG_TEST_MUTEX.lock().await;
 
     let pg = match TestPgServer::start() {
         Some(s) => s,
-        None => {
-            eprintln!("Skipping test: postgresql not available in test environment");
-            return;
-        }
+        None => return common::skip_service("PostgreSQL"),
     };
 
     let source_db = "view_dep_source";
@@ -997,7 +1032,8 @@ async fn test_postgres_view_dependency_order_restoration() {
                 "CREATE TABLE raw_data (id INT PRIMARY KEY, val TEXT);
                  INSERT INTO raw_data VALUES (1, 'hello'), (2, 'world');
                  CREATE VIEW z_base_view AS SELECT id, val FROM raw_data WHERE id > 0;
-                 CREATE VIEW a_dependent_view AS SELECT id, upper(val) AS uval FROM z_base_view;",
+                 CREATE FUNCTION z_upper(text) RETURNS text LANGUAGE SQL IMMUTABLE AS 'SELECT upper($1)';
+                 CREATE VIEW a_dependent_view AS SELECT id, z_upper(val) AS uval FROM z_base_view;",
             )
             .await
             .unwrap();
@@ -1053,10 +1089,7 @@ async fn test_postgres_libpq_key_value_connection_inspect() {
 
     let pg = match TestPgServer::start() {
         Some(s) => s,
-        None => {
-            eprintln!("Skipping test: postgresql not available in test environment");
-            return;
-        }
+        None => return common::skip_service("PostgreSQL"),
     };
 
     assert!(pg.createdb("libpq_kv_db"));
@@ -1084,10 +1117,7 @@ async fn test_postgres_libpq_key_value_backup_restore_roundtrip() {
 
     let pg = match TestPgServer::start() {
         Some(s) => s,
-        None => {
-            eprintln!("Skipping test: postgresql not available in test environment");
-            return;
-        }
+        None => return common::skip_service("PostgreSQL"),
     };
 
     assert!(pg.createdb("libpq_src"));
@@ -1168,10 +1198,7 @@ async fn test_postgres_extension_and_reserved_schema_roundtrip() {
 
     let pg = match TestPgServer::start() {
         Some(s) => s,
-        None => {
-            eprintln!("Skipping test: postgresql not available in test environment");
-            return;
-        }
+        None => return common::skip_service("PostgreSQL"),
     };
 
     assert!(pg.createdb("ext_src_db"));
@@ -1247,10 +1274,7 @@ async fn test_postgres_restore_single_transaction_rollback_on_failure() {
 
     let pg = match TestPgServer::start() {
         Some(s) => s,
-        None => {
-            eprintln!("Skipping test: postgresql not available in test environment");
-            return;
-        }
+        None => return common::skip_service("PostgreSQL"),
     };
 
     assert!(pg.createdb("single_tx_db"));
@@ -1335,4 +1359,50 @@ async fn test_postgres_restore_single_transaction_rollback_on_failure() {
         regclass.is_none(),
         "Table must NOT exist because single_transaction rolled back the entire restore!"
     );
+}
+
+#[tokio::test]
+async fn test_postgres_partition_roundtrip() {
+    let _guard = PG_TEST_MUTEX.lock().await;
+    let Some(pg) = TestPgServer::start() else {
+        common::skip_service("PostgreSQL");
+        return;
+    };
+    let url = format!("postgres://postgres@127.0.0.1:{}/postgres", pg.port);
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    client.batch_execute("CREATE TABLE z_events (id integer, label text, PRIMARY KEY (id)) PARTITION BY RANGE (id);
+CREATE TABLE a_events PARTITION OF z_events FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id);
+CREATE TABLE aa_events (label text, id integer NOT NULL);
+ALTER TABLE a_events ATTACH PARTITION aa_events FOR VALUES FROM (0) TO (50);
+CREATE INDEX ON z_events (label);
+INSERT INTO z_events VALUES (10, 'first');").await.unwrap();
+
+    let adapter = PostgresAdapter::new(&url);
+    let mut bytes = Vec::new();
+    let mut encoder = StreamEncoder::new(&mut bytes);
+    adapter.backup(&mut encoder).await.unwrap();
+    encoder.finish().await.unwrap();
+    client
+        .batch_execute("DROP TABLE z_events CASCADE")
+        .await
+        .unwrap();
+
+    let mut decoder = StreamDecoder::new(&bytes[..]);
+    adapter
+        .restore(
+            &mut decoder,
+            &RestoreOptions {
+                target_database_override: None,
+                drop_existing: false,
+                single_transaction: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let row = client.query_one("WITH added AS (INSERT INTO z_events VALUES (21, 'second') RETURNING tableoid) SELECT (SELECT count(*)::int FROM z_events) + (SELECT count(*)::int FROM added WHERE tableoid = 'aa_events'::regclass)", &[]).await.unwrap();
+    assert_eq!(row.get::<_, i32>(0), 2);
 }

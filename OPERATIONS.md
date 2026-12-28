@@ -179,11 +179,9 @@ RENAME TABLE
 
 ## 4. Stale Lock Troubleshooting
 
-If a backup worker process crashed unexpectedly or was hard-killed (`SIGKILL` / out-of-memory killer outside Dumper):
+Backup, restore, verification, and repository checks share locks. Initialization, pruning, and retention changes require exclusive access.
+Grant these commands permission to list, read, write, and delete objects under `locks/`.
 
-1. Check active locks:
-   `dumper check`
-2. Remove expired locks:
-   `dumper unlock`
-3. Force unlock all locks if confirmed inactive:
-   `dumper unlock --force`
+1. Inspect `locks/` and check the named hosts for active jobs. A successful `dumper check` can coexist with other shared locks.
+2. Run `dumper unlock` to remove expired locks.
+3. If a corrupt lock blocks access, stop all jobs on every host before running `dumper unlock --force`. This removes active locks too.

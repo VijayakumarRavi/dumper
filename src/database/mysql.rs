@@ -171,7 +171,7 @@ impl DatabaseAdapter for MysqlAdapter {
             database: meta.database.clone(),
             server_version: meta.server_version.clone(),
             dumper_version: crate::VERSION.into(),
-            start_time: chrono::Utc::now().timestamp(),
+            start_time: jiff::Timestamp::now().as_second(),
         };
         encoder.write_record(&StreamRecord::Header(header)).await?;
 
@@ -198,7 +198,7 @@ impl DatabaseAdapter for MysqlAdapter {
             let create_sql = format!("{};", show_row.1);
 
             let cols_query = format!(
-                "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = {} AND extra NOT LIKE '%GENERATED%' ORDER BY ordinal_position",
+                "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = {} AND extra NOT LIKE '%VIRTUAL GENERATED%' AND extra NOT LIKE '%STORED GENERATED%' AND extra NOT LIKE '%PERSISTENT GENERATED%' ORDER BY ordinal_position",
                 escape_mysql_string(table)
             );
             let col_names: Vec<String> =
@@ -250,7 +250,12 @@ impl DatabaseAdapter for MysqlAdapter {
                 .await
                 .map_err(|e| DumperError::Database(e.to_string()))?;
 
-            let mut batch_rows = Vec::new();
+            // TableDataSlice serializes its byte buffer as a JSON array of integers.
+            // Each inner byte uses at most four outer bytes, including the comma.
+            // Leave room below the frame limit and keep ordinary slices small.
+            const BATCH_BYTES: usize = 1024 * 1024;
+            let mut batch = Vec::new();
+            let mut batch_rows = 0;
             let mut slice_seq = 0u64;
             let mut binary_cols: Option<HashSet<usize>> = None;
 
@@ -303,36 +308,42 @@ impl DatabaseAdapter for MysqlAdapter {
                     };
                     row_values.push(mval);
                 }
-                batch_rows.push(row_values);
-                total_rows += 1;
-
-                if batch_rows.len() >= 1000 {
+                let row = serde_json::to_vec(&row_values)?;
+                if batch_rows > 0
+                    && (batch_rows >= 1000 || batch.len() + row.len() + 2 > BATCH_BYTES)
+                {
+                    batch.push(b']');
                     slice_seq += 1;
-                    let data = serde_json::to_vec(&batch_rows)?;
                     encoder
                         .write_record(&StreamRecord::TableDataSlice(TableDataSliceRecord {
                             schema_name: db.clone(),
                             table_name: table.clone(),
                             slice_seq,
                             is_last: false,
-                            data,
+                            data: std::mem::take(&mut batch),
                         }))
                         .await?;
-                    batch_rows.clear();
+                    batch_rows = 0;
                 }
+
+                // A large individual row gets its own frame. The encoder checks
+                // its actual serialized size against the format's maximum.
+                batch.push(if batch_rows == 0 { b'[' } else { b',' });
+                batch.extend_from_slice(&row);
+                batch_rows += 1;
+                total_rows += 1;
             }
 
-            // Flush final batch
-            if !batch_rows.is_empty() {
+            if batch_rows > 0 {
+                batch.push(b']');
                 slice_seq += 1;
-                let data = serde_json::to_vec(&batch_rows)?;
                 encoder
                     .write_record(&StreamRecord::TableDataSlice(TableDataSliceRecord {
                         schema_name: db.clone(),
                         table_name: table.clone(),
                         slice_seq,
                         is_last: false,
-                        data,
+                        data: batch,
                     }))
                     .await?;
             }
@@ -582,7 +593,7 @@ impl DatabaseAdapter for MysqlAdapter {
                             Some(cols) => cols.clone(),
                             None => {
                                 let cols_query = format!(
-                                    "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = {} AND extra NOT LIKE '%GENERATED%' ORDER BY ordinal_position",
+                                    "SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = {} AND extra NOT LIKE '%VIRTUAL GENERATED%' AND extra NOT LIKE '%STORED GENERATED%' AND extra NOT LIKE '%PERSISTENT GENERATED%' ORDER BY ordinal_position",
                                     escape_mysql_string(&d.table_name)
                                 );
                                 let cols: Vec<String> = conn

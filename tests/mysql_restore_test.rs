@@ -1,3 +1,5 @@
+mod common;
+
 use dumper::database::mysql::MysqlAdapter;
 use dumper::database::{DatabaseAdapter, RestoreOptions};
 use dumper::stream::decoder::StreamDecoder;
@@ -95,6 +97,11 @@ impl TestMysqlServer {
             ])
             .output()
             .expect("failed to execute mariadb client command");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 }
@@ -110,10 +117,7 @@ impl Drop for TestMysqlServer {
 async fn test_mysql_restore_propagates_insert_error() {
     let mysql = match TestMysqlServer::start() {
         Some(server) => server,
-        None => {
-            eprintln!("MariaDB/MySQL not available or failed to start, skipping test.");
-            return;
-        }
+        None => return common::skip_service("MariaDB"),
     };
 
     let adapter = MysqlAdapter::new(&mysql.url());
@@ -201,10 +205,7 @@ async fn test_mysql_restore_propagates_insert_error() {
 async fn test_mysql_restore_batch_inserts_and_escaping_roundtrip() {
     let mysql = match TestMysqlServer::start() {
         Some(server) => server,
-        None => {
-            eprintln!("MariaDB/MySQL not available or failed to start, skipping test.");
-            return;
-        }
+        None => return common::skip_service("MariaDB"),
     };
 
     let adapter = MysqlAdapter::new(&mysql.url());
@@ -332,10 +333,7 @@ async fn test_mysql_restore_batch_inserts_and_escaping_roundtrip() {
 async fn test_mysql_restore_transaction_rollback_on_failure() {
     let mysql = match TestMysqlServer::start() {
         Some(server) => server,
-        None => {
-            eprintln!("MariaDB/MySQL not available or failed to start, skipping test.");
-            return;
-        }
+        None => return common::skip_service("MariaDB"),
     };
 
     let adapter = MysqlAdapter::new(&mysql.url());
@@ -436,10 +434,7 @@ async fn test_mysql_restore_transaction_rollback_on_failure() {
 async fn test_mysql_binary_and_text_columns_roundtrip() {
     let mysql = match TestMysqlServer::start() {
         Some(s) => s,
-        None => {
-            eprintln!("Skipping test: mariadb not available");
-            return;
-        }
+        None => return common::skip_service("MariaDB"),
     };
 
     // Create table with VARCHAR, TEXT, VARBINARY, and BLOB columns
@@ -515,10 +510,7 @@ async fn test_mysql_binary_and_text_columns_roundtrip() {
 async fn test_mysql_key_value_connection_inspect() {
     let mysql = match TestMysqlServer::start() {
         Some(s) => s,
-        None => {
-            eprintln!("Skipping test: mariadb not available");
-            return;
-        }
+        None => return common::skip_service("MariaDB"),
     };
 
     let kv_conn = format!(
@@ -536,4 +528,43 @@ async fn test_mysql_key_value_connection_inspect() {
 
     assert_eq!(meta.engine, "mysql");
     assert_eq!(meta.database, "testdb");
+}
+
+#[tokio::test]
+async fn test_mysql_wide_rows_roundtrip() {
+    let Some(mysql) = TestMysqlServer::start() else {
+        common::skip_service("MariaDB");
+        return;
+    };
+    mysql.query(
+        "CREATE TABLE large_rows (id INT AUTO_INCREMENT PRIMARY KEY, payload TEXT NOT NULL)",
+    );
+    mysql.query("INSERT INTO large_rows (payload) SELECT REPEAT('z', 30000) FROM seq_1_to_400");
+
+    let adapter = MysqlAdapter::new(&mysql.url());
+    let mut buffer = Vec::new();
+    let mut encoder = StreamEncoder::new(&mut buffer);
+    assert_eq!(
+        adapter.backup(&mut encoder).await.unwrap().rows_backed_up,
+        400
+    );
+    encoder.finish().await.unwrap();
+    mysql.query("DROP TABLE large_rows");
+
+    let mut decoder = StreamDecoder::new(&buffer[..]);
+    adapter
+        .restore(
+            &mut decoder,
+            &RestoreOptions {
+                target_database_override: None,
+                drop_existing: false,
+                single_transaction: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        mysql.query("SELECT count(*) FROM large_rows WHERE payload = REPEAT('z', 30000)"),
+        "400"
+    );
 }

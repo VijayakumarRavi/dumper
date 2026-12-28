@@ -192,23 +192,12 @@ impl StorageBackend for LocalBackend {
 
             drop(file);
 
-            if let Err(rename_err) = fs::rename(&tmp_path, &target_path).await {
-                // On Windows, rename fails if target already exists. Remove and retry.
-                if fs::try_exists(&target_path).await.unwrap_or(false) {
-                    let _ = fs::remove_file(&target_path).await;
-                    fs::rename(&tmp_path, &target_path).await.map_err(|e| {
-                        DumperError::Repository(format!(
-                            "Failed to rename temp file {:?} to {:?}: {}",
-                            tmp_path, target_path, e
-                        ))
-                    })?;
-                } else {
-                    return Err(DumperError::Repository(format!(
-                        "Failed to rename temp file {:?} to {:?}: {}",
-                        tmp_path, target_path, rename_err
-                    )));
-                }
-            }
+            fs::rename(&tmp_path, &target_path).await.map_err(|e| {
+                DumperError::Repository(format!(
+                    "Failed to rename temp file {:?} to {:?}: {}",
+                    tmp_path, target_path, e
+                ))
+            })?;
 
             #[cfg(unix)]
             {
@@ -249,12 +238,12 @@ impl StorageBackend for LocalBackend {
 
     async fn object_exists(&self, path: &str) -> Result<bool, DumperError> {
         let target_path = self.resolve_path(path)?;
-        Ok(fs::try_exists(&target_path).await.unwrap_or(false))
+        Ok(fs::try_exists(&target_path).await?)
     }
 
     async fn delete_object(&self, path: &str) -> Result<(), DumperError> {
         let target_path = self.resolve_path(path)?;
-        if fs::try_exists(&target_path).await.unwrap_or(false) {
+        if fs::try_exists(&target_path).await? {
             fs::remove_file(&target_path).await.map_err(|e| {
                 DumperError::Repository(format!("Failed to delete object '{}': {}", path, e))
             })?;
@@ -265,46 +254,38 @@ impl StorageBackend for LocalBackend {
     async fn list_objects(&self, prefix: &str) -> Result<Vec<String>, DumperError> {
         let prefix_clean = prefix.trim_start_matches('/').replace('\\', "/");
         let mut results = Vec::new();
-        let target_dir = self.base_path.join(&prefix_clean);
-
-        if !fs::try_exists(&target_dir).await.unwrap_or(false) {
-            // It might be a prefix of file names, or directory doesn't exist
-            let search_dir = target_dir.parent().unwrap_or(&self.base_path);
-            if fs::try_exists(search_dir).await.unwrap_or(false) {
-                let mut entries = fs::read_dir(search_dir).await?;
-                while let Some(entry) = entries.next_entry().await? {
-                    let full_path = entry.path();
-                    if let Ok(rel) = full_path.strip_prefix(&self.base_path) {
-                        let rel_str = rel.to_string_lossy().replace('\\', "/");
-                        if rel_str.starts_with(&prefix_clean) && entry.file_type().await?.is_file()
-                        {
-                            results.push(rel_str);
-                        }
-                    }
-                }
+        let target_dir = self.resolve_path(&prefix_clean)?;
+        match fs::symlink_metadata(&target_dir).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(results),
+            Err(e) => return Err(e.into()),
+            Ok(meta) if !meta.is_dir() => {
+                return Err(DumperError::Repository(format!(
+                    "Expected repository directory: {}",
+                    target_dir.display()
+                )))
             }
-            return Ok(results);
+            Ok(_) => {}
         }
 
         // Recursive directory traversal
         let mut dirs = vec![target_dir];
         while let Some(dir) = dirs.pop() {
-            let mut entries = match fs::read_dir(&dir).await {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
+            let mut entries = fs::read_dir(&dir).await?;
             while let Some(entry) = entries.next_entry().await? {
                 let file_type = entry.file_type().await?;
                 let full_path = entry.path();
                 if file_type.is_dir() {
                     dirs.push(full_path);
-                } else if file_type.is_file() {
-                    if let Ok(rel) = full_path.strip_prefix(&self.base_path) {
-                        let rel_str = rel.to_string_lossy().replace('\\', "/");
-                        // Ignore hidden temp files
-                        if !entry.file_name().to_string_lossy().starts_with(".tmp_") {
-                            results.push(rel_str);
-                        }
+                } else if !file_type.is_file() {
+                    return Err(DumperError::Repository(format!(
+                        "Unexpected entry: {}",
+                        full_path.display()
+                    )));
+                } else if let Ok(rel) = full_path.strip_prefix(&self.base_path) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    // Ignore hidden temp files
+                    if !entry.file_name().to_string_lossy().starts_with(".tmp_") {
+                        results.push(rel_str);
                     }
                 }
             }
@@ -318,10 +299,7 @@ impl StorageBackend for LocalBackend {
         let mut count = 0;
         let mut dirs = vec![self.base_path.clone()];
         while let Some(dir) = dirs.pop() {
-            let mut entries = match fs::read_dir(&dir).await {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
+            let mut entries = fs::read_dir(&dir).await?;
             while let Some(entry) = entries.next_entry().await.map_err(|e| {
                 DumperError::Repository(format!("Failed to read directory {:?}: {}", dir, e))
             })? {
@@ -345,10 +323,7 @@ impl StorageBackend for LocalBackend {
         let mut cleaned = 0;
         let mut dirs = vec![self.base_path.clone()];
         while let Some(dir) = dirs.pop() {
-            let mut entries = match fs::read_dir(&dir).await {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
+            let mut entries = fs::read_dir(&dir).await?;
             while let Some(entry) = entries.next_entry().await.map_err(|e| {
                 DumperError::Repository(format!("Failed to read directory {:?}: {}", dir, e))
             })? {

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -18,8 +18,8 @@ pub struct SnapshotMetadata {
     pub engine: String,
     pub database: String,
     pub server_version: String,
-    pub started_at: DateTime<Utc>,
-    pub completed_at: DateTime<Utc>,
+    pub started_at: Timestamp,
+    pub completed_at: Timestamp,
     pub duration_seconds: u64,
     pub logical_bytes: u64,
     pub stored_bytes: u64,

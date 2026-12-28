@@ -10,7 +10,6 @@ pub struct StreamDecoder<R: AsyncRead + Unpin + Send> {
     records_read: u64,
     bytes_read: u64,
     reached_eof: bool,
-    trailer_verified: bool,
     stream_hasher: Sha256,
 }
 
@@ -22,7 +21,6 @@ impl<R: AsyncRead + Unpin + Send> StreamDecoder<R> {
             records_read: 0,
             bytes_read: 0,
             reached_eof: false,
-            trailer_verified: false,
             stream_hasher: Sha256::new(),
         }
     }
@@ -59,14 +57,9 @@ impl<R: AsyncRead + Unpin + Send> StreamDecoder<R> {
         match self.reader.read_exact(&mut header).await {
             Ok(_) => {}
             Err(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                if self.trailer_verified {
-                    self.reached_eof = true;
-                    return Ok(None);
-                } else {
-                    return Err(DumperError::Integrity(
-                        "Stream ended prematurely before Trailer record was received".into(),
-                    ));
-                }
+                return Err(DumperError::Integrity(
+                    "Stream ended prematurely before Trailer record was received".into(),
+                ));
             }
             Err(e) => return Err(DumperError::Io(e)),
         }
@@ -123,6 +116,7 @@ impl<R: AsyncRead + Unpin + Send> StreamDecoder<R> {
             )));
         }
 
+        let record_start = self.bytes_read;
         self.records_read += 1;
         self.bytes_read += 6 + payload_len as u64 + 4;
 
@@ -186,7 +180,14 @@ impl<R: AsyncRead + Unpin + Send> StreamDecoder<R> {
                         self.records_read - 1
                     )));
                 }
-                self.trailer_verified = true;
+                if t.total_logical_bytes != record_start {
+                    return Err(DumperError::Integrity("Stream byte count mismatch".into()));
+                }
+                if self.reader.read(&mut [0]).await? != 0 {
+                    return Err(DumperError::Integrity(
+                        "Unexpected data after Trailer".into(),
+                    ));
+                }
                 self.reached_eof = true;
                 StreamRecord::Trailer(t)
             }
@@ -208,6 +209,17 @@ impl<R: AsyncRead + Unpin + Send> StreamDecoder<R> {
 mod tests {
     use super::*;
     use crate::stream::encoder::StreamEncoder;
+
+    #[tokio::test]
+    async fn test_empty_stream_trailer() {
+        let mut buffer = Vec::new();
+        StreamEncoder::new(&mut buffer).finish().await.unwrap();
+        let mut decoder = StreamDecoder::new(&buffer[..]);
+        assert!(matches!(
+            decoder.read_next_record().await.unwrap(),
+            Some(StreamRecord::Trailer(_))
+        ));
+    }
 
     #[tokio::test]
     async fn test_stream_encode_decode_roundtrip() {
@@ -298,6 +310,16 @@ mod tests {
 
         let r5 = decoder.read_next_record().await.unwrap();
         assert!(r5.is_none());
+
+        buffer.push(0);
+        let mut decoder = StreamDecoder::new(&buffer[..]);
+        for _ in 0..3 {
+            decoder.read_next_record().await.unwrap();
+        }
+        assert!(matches!(
+            decoder.read_next_record().await,
+            Err(DumperError::Integrity(_))
+        ));
     }
 
     #[tokio::test]
