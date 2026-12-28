@@ -1,7 +1,7 @@
 use crate::error::{sanitize_secrets, DumperError};
 use crate::repository::backend::StorageBackend;
 use crate::repository::s3::sigv4::SigV4Signer;
-use chrono::Utc;
+use jiff::Timestamp;
 use rand::Rng;
 use reqwest::{Client, Method, Response, StatusCode};
 use std::collections::BTreeMap;
@@ -132,7 +132,7 @@ impl S3Client {
         let mut delay = Duration::from_millis(200);
 
         for attempt in 0..=max_retries {
-            let now = Utc::now();
+            let now = Timestamp::now();
             let canonical_uri = self.build_canonical_uri(key);
 
             let mut headers = BTreeMap::new();
@@ -322,7 +322,7 @@ impl StorageBackend for S3Client {
     }
 
     async fn list_objects(&self, prefix: &str) -> Result<Vec<String>, DumperError> {
-        let search_prefix = self.full_key(prefix);
+        let search_prefix = self.full_key(&format!("{}/", prefix.trim_end_matches('/')));
         let mut results = Vec::new();
         let mut continuation_token: Option<String> = None;
 
@@ -351,33 +351,22 @@ impl StorageBackend for S3Client {
                 .await
                 .map_err(|e| DumperError::S3(e.to_string()))?;
 
-            // Lightweight XML parsing of <Key> and <NextContinuationToken>
-            for key_match in extract_xml_tags(&body, "Key") {
-                // Strip the repository prefix
-                let clean_key = if !self.prefix.is_empty() && key_match.starts_with(&self.prefix) {
-                    key_match[self.prefix.len()..]
-                        .trim_start_matches('/')
-                        .to_string()
-                } else {
-                    key_match
-                };
-                results.push(clean_key);
+            let page = ListPage::parse(&body)?;
+            for object in page.contents {
+                let suffix = object.key.strip_prefix(&search_prefix).ok_or_else(|| {
+                    DumperError::S3("Object outside requested listing prefix".into())
+                })?;
+                if !suffix.is_empty() {
+                    results.push(format!("{}/{}", prefix.trim_end_matches('/'), suffix));
+                }
             }
-
-            let is_truncated = extract_xml_tags(&body, "IsTruncated")
-                .first()
-                .map(|s| s.trim().eq_ignore_ascii_case("true"));
-
-            if is_truncated == Some(false) {
+            if !page.is_truncated {
                 break;
             }
-
-            let tokens = extract_xml_tags(&body, "NextContinuationToken");
-            if let Some(next) = tokens.into_iter().next().filter(|t| !t.trim().is_empty()) {
-                continuation_token = Some(next);
-            } else {
-                break;
+            if page.next_continuation_token == continuation_token {
+                return Err(DumperError::S3("Repeated S3 continuation token".into()));
             }
+            continuation_token = page.next_continuation_token;
         }
 
         results.sort();
@@ -385,85 +374,38 @@ impl StorageBackend for S3Client {
     }
 }
 
-fn unescape_xml(s: &str) -> String {
-    s.replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ListPage {
+    key_count: usize,
+    is_truncated: bool,
+    next_continuation_token: Option<String>,
+    #[serde(default)]
+    contents: Vec<ListObject>,
 }
 
-fn extract_xml_tags(xml: &str, tag: &str) -> Vec<String> {
-    let mut results = Vec::new();
-    let mut cursor = xml;
+#[derive(serde::Deserialize)]
+struct ListObject {
+    #[serde(rename = "Key")]
+    key: String,
+}
 
-    let search_prefix = format!("<{}", tag);
-    let close_tag_start = format!("</{}", tag);
-
-    while let Some(start_pos) = cursor.find(&search_prefix) {
-        let after_start = &cursor[start_pos + search_prefix.len()..];
-        let next_char = after_start.chars().next();
-        match next_char {
-            Some('>') => {
-                // Exact tag: <tag>content</tag>
-                let content_start = &after_start[1..];
-                if let Some(close_pos) = content_start.find(&close_tag_start) {
-                    let content = &content_start[..close_pos];
-                    results.push(unescape_xml(content));
-                    let after_close = &content_start[close_pos + close_tag_start.len()..];
-                    if let Some(end_angle) = after_close.find('>') {
-                        cursor = &after_close[end_angle + 1..];
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            Some('/') => {
-                // Self-closing: <tag/>
-                if let Some(stripped) = after_start.strip_prefix("/>") {
-                    results.push(String::new());
-                    cursor = stripped;
-                } else {
-                    cursor = after_start;
-                }
-            }
-            Some(c) if c.is_ascii_whitespace() => {
-                // Tag with attributes or namespaces: <tag attr="val">content</tag> or <tag attr="val" />
-                if let Some(open_end) = after_start.find('>') {
-                    let open_tag_content = &after_start[..open_end];
-                    if open_tag_content.trim_end().ends_with('/') {
-                        // Self-closing: <tag attr="val" />
-                        results.push(String::new());
-                        cursor = &after_start[open_end + 1..];
-                    } else {
-                        let content_start = &after_start[open_end + 1..];
-                        if let Some(close_pos) = content_start.find(&close_tag_start) {
-                            let content = &content_start[..close_pos];
-                            results.push(unescape_xml(content));
-                            let after_close = &content_start[close_pos + close_tag_start.len()..];
-                            if let Some(end_angle) = after_close.find('>') {
-                                cursor = &after_close[end_angle + 1..];
-                            } else {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                } else {
-                    break;
-                }
-            }
-            _ => {
-                // E.g. <Keyword> when searching for <Key> - skip past prefix
-                cursor = after_start;
-            }
+impl ListPage {
+    fn parse(body: &str) -> Result<Self, DumperError> {
+        let page: Self = quick_xml::de::from_str(body)
+            .map_err(|e| DumperError::S3(format!("Invalid ListObjectsV2 response: {e}")))?;
+        // Prune must never use a partial list of committed snapshots.
+        if page.key_count != page.contents.len()
+            || (page.is_truncated
+                && page
+                    .next_continuation_token
+                    .as_deref()
+                    .is_none_or(|t| t.trim().is_empty()))
+        {
+            return Err(DumperError::S3("Incomplete ListObjectsV2 response".into()));
         }
+        Ok(page)
     }
-
-    results
 }
 
 #[cfg(test)]
@@ -511,18 +453,22 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_xml_tags() {
-        let xml = r#"<ListBucketResult><Key>blobs/ab/1234</Key><Key>blobs/cd/5678</Key><NextContinuationToken>token_xyz</NextContinuationToken></ListBucketResult>"#;
-        let keys = extract_xml_tags(xml, "Key");
-        assert_eq!(keys, vec!["blobs/ab/1234", "blobs/cd/5678"]);
-        let tokens = extract_xml_tags(xml, "NextContinuationToken");
-        assert_eq!(tokens, vec!["token_xyz"]);
+    fn test_incomplete_s3_listing_fails_closed() {
+        for body in [
+            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+            "<ListBucketResult><KeyCount>1</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>",
+            "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>true</IsTruncated></ListBucketResult>",
+            "<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated>",
+        ] {
+            assert!(ListPage::parse(body).is_err(), "{body}");
+        }
     }
 
     #[test]
     fn test_extract_xml_with_attributes_namespaces_and_entities() {
         let xml = r#"<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
             <Name>test-bucket</Name>
+            <KeyCount>2</KeyCount>
             <IsTruncated>false</IsTruncated>
             <Contents>
                 <Key xmlns="http://s3.amazonaws.com/doc/2006-03-01/">blobs/12/&lt;data&gt;&amp;test&apos;file&quot;.dmp</Key>
@@ -534,17 +480,13 @@ mod tests {
             <Keyword>ignore_me</Keyword>
         </ListBucketResult>"#;
 
-        let keys = extract_xml_tags(xml, "Key");
+        let page = ListPage::parse(xml).unwrap();
+        assert!(!page.is_truncated);
+        let keys: Vec<_> = page.contents.into_iter().map(|o| o.key).collect();
         assert_eq!(
             keys,
             vec!["blobs/12/<data>&test'file\".dmp", "blobs/34/regular.dmp"]
         );
-
-        let truncated = extract_xml_tags(xml, "IsTruncated");
-        assert_eq!(truncated, vec!["false"]);
-
-        // Should NOT falsely match Keyword when searching for Key
-        assert_eq!(extract_xml_tags(xml, "Keyword"), vec!["ignore_me"]);
     }
 
     #[test]

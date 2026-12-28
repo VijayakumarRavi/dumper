@@ -195,6 +195,12 @@ async fn test_corrupted_lock_file_unlock_force() {
         .await
         .unwrap();
 
+    assert!(
+        RepositoryLock::acquire(backend.clone(), LockType::Exclusive)
+            .await
+            .is_err()
+    );
+
     // Non-force unlock must not remove corrupted lock file
     let removed_normal = RepositoryLock::unlock_all(backend.as_ref(), false)
         .await
@@ -219,9 +225,9 @@ async fn test_corrupted_lock_file_unlock_force() {
 #[tokio::test]
 async fn test_backup_exceeds_lock_ttl_with_heartbeat_renewal() {
     let _test_guard = TEST_LOCK_MUTEX.lock().await;
-    use chrono::{Duration as ChronoDuration, Utc};
     use dumper::repository::backend::StorageBackend;
     use dumper::repository::lock::LockInfo;
+    use jiff::Timestamp;
 
     let dir = tempdir().unwrap();
     let backend = std::sync::Arc::new(
@@ -230,7 +236,7 @@ async fn test_backup_exceeds_lock_ttl_with_heartbeat_renewal() {
             .unwrap(),
     );
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     // Simulate a lock created 3 hours ago (far exceeding normal 2-hour default TTL),
     // but with an active heartbeat updated 10 seconds ago.
     let long_running_lock_info = LockInfo {
@@ -238,8 +244,8 @@ async fn test_backup_exceeds_lock_ttl_with_heartbeat_renewal() {
         lock_type: LockType::Shared,
         hostname: "worker-backup-node-1".into(),
         pid: 9999,
-        created_at: now - ChronoDuration::hours(3),
-        last_heartbeat: Some(now - ChronoDuration::seconds(10)),
+        created_at: now - jiff::SignedDuration::from_hours(3),
+        last_heartbeat: Some(now - jiff::SignedDuration::from_secs(10)),
     };
 
     let lock_path = format!("locks/{}", long_running_lock_info.lock_id);
@@ -275,8 +281,8 @@ async fn test_backup_exceeds_lock_ttl_with_heartbeat_renewal() {
         lock_type: LockType::Shared,
         hostname: "worker-backup-node-1".into(),
         pid: 9999,
-        created_at: now - ChronoDuration::hours(3),
-        last_heartbeat: Some(now - ChronoDuration::minutes(20)),
+        created_at: now - jiff::SignedDuration::from_hours(3),
+        last_heartbeat: Some(now - jiff::SignedDuration::from_mins(20)),
     };
     let stale_bytes = serde_json::to_vec(&stale_lock_info).unwrap();
     backend.put_object(&lock_path, &stale_bytes).await.unwrap();

@@ -198,19 +198,26 @@ impl<B: StorageBackend> RepositoryEngine<B> {
     pub async fn list_snapshots(&self) -> Result<Vec<SnapshotMetadata>, DumperError> {
         let keys = self.backend.list_objects("snapshots").await?;
 
-        let futures = keys.into_iter().map(|key| async move {
+        use futures_util::{StreamExt, TryStreamExt};
+        let futures = futures_util::stream::iter(keys).map(|key| async move {
             let data = self.backend.get_object(&key).await.map_err(|e| {
                 DumperError::Repository(format!("Failed to read snapshot '{}': {}", key, e))
             })?;
-            self.decode_snapshot_data(&data).map_err(|e| {
+            let snapshot = self.decode_snapshot_data(&data).map_err(|e| {
                 DumperError::Format(format!(
                     "Failed to parse snapshot metadata in '{}': {}",
                     key, e
                 ))
-            })
+            })?;
+            if key != SnapshotMetadata::snapshot_path(&snapshot.id) {
+                return Err(DumperError::Integrity(format!(
+                    "Snapshot ID mismatch in {key}"
+                )));
+            }
+            Ok(snapshot)
         });
 
-        let mut snapshots = futures_util::future::try_join_all(futures).await?;
+        let mut snapshots: Vec<_> = futures.buffered(16).try_collect().await?;
 
         snapshots.sort_by_key(|b| std::cmp::Reverse(b.started_at));
         Ok(snapshots)
@@ -222,14 +229,12 @@ impl<B: StorageBackend> RepositoryEngine<B> {
     /// known snapshot files. Unparseable/corrupted snapshot files during search do not
     /// prevent finding a valid snapshot (SEC-07).
     pub async fn find_snapshot(&self, id_query: &str) -> Result<SnapshotMetadata, DumperError> {
+        if id_query.is_empty() || id_query.contains(['/', '\\']) || id_query.contains("..") {
+            return Err(DumperError::Repository("Invalid snapshot ID".into()));
+        }
         // 1. Direct path lookup: if id_query is an exact snapshot ID
         let direct_path = SnapshotMetadata::snapshot_path(id_query);
-        if self
-            .backend
-            .object_exists(&direct_path)
-            .await
-            .unwrap_or(false)
-        {
+        if self.backend.object_exists(&direct_path).await? {
             let data = self.backend.get_object(&direct_path).await?;
             let snapshot = self.decode_snapshot_data(&data).map_err(|e| {
                 DumperError::Format(format!(
@@ -237,35 +242,36 @@ impl<B: StorageBackend> RepositoryEngine<B> {
                     direct_path, e
                 ))
             })?;
-            if snapshot.id == id_query
-                || snapshot.id.starts_with(id_query)
-                || snapshot.full_id == id_query
-                || snapshot.full_id.starts_with(id_query)
-            {
-                return Ok(snapshot);
+            if snapshot.id != id_query {
+                return Err(DumperError::Integrity(format!(
+                    "Snapshot ID mismatch in {direct_path}"
+                )));
             }
+            return Ok(snapshot);
         }
 
         // 2. Search all snapshot keys by prefix or full ID, ignoring corrupt files so they
         // don't cause a Denial of Service for valid restores.
         let keys = self.backend.list_objects("snapshots").await?;
+        let mut found = None;
         for key in keys {
-            if let Ok(data) = self.backend.get_object(&key).await {
-                if let Ok(s) = self.decode_snapshot_data(&data) {
-                    if s.id == id_query
-                        || s.id.starts_with(id_query)
-                        || s.full_id == id_query
-                        || s.full_id.starts_with(id_query)
-                    {
-                        return Ok(s);
+            let data = self.backend.get_object(&key).await?;
+            if let Ok(s) = self.decode_snapshot_data(&data) {
+                if key == SnapshotMetadata::snapshot_path(&s.id)
+                    && (s.id.starts_with(id_query) || s.full_id.starts_with(id_query))
+                {
+                    if found.is_some() {
+                        return Err(DumperError::Repository(format!(
+                            "Ambiguous snapshot ID '{id_query}'"
+                        )));
                     }
+                    found = Some(s);
                 }
             }
         }
-        Err(DumperError::Repository(format!(
-            "Snapshot '{}' not found in repository",
-            id_query
-        )))
+        found.ok_or_else(|| {
+            DumperError::Repository(format!("Snapshot '{}' not found in repository", id_query))
+        })
     }
 
     /// Delete snapshot metadata (does not remove underlying blobs; prune does that)
@@ -294,16 +300,14 @@ impl<B: StorageBackend> RepositoryEngine<B> {
         for blob_key in all_blobs {
             let hash = blob_key.split(['/', '\\']).next_back().unwrap_or("");
             if !referenced_hashes.contains(hash) {
-                if let Ok(size) = self.backend.get_object_size(&blob_key).await {
-                    deleted_bytes += size;
-                }
-                let _ = self.backend.delete_object(&blob_key).await;
+                deleted_bytes += self.backend.get_object_size(&blob_key).await?;
+                self.backend.delete_object(&blob_key).await?;
                 deleted_count += 1;
             }
         }
 
         // 3. Clean up abandoned temporary files (e.g. from interrupted uploads or crashes)
-        let _ = self.backend.cleanup_temp_files().await;
+        self.backend.cleanup_temp_files().await?;
 
         Ok((deleted_count, deleted_bytes))
     }
@@ -411,8 +415,8 @@ mod tests {
             engine: "postgresql".into(),
             database: "app_db".into(),
             server_version: "17.0".into(),
-            started_at: chrono::Utc::now(),
-            completed_at: chrono::Utc::now(),
+            started_at: jiff::Timestamp::now(),
+            completed_at: jiff::Timestamp::now(),
             duration_seconds: 1,
             logical_bytes: chunk1.len() as u64,
             stored_bytes: ref1.stored_size,
@@ -484,8 +488,8 @@ mod tests {
             engine: "postgresql".into(),
             database: "test_db".into(),
             server_version: "16".into(),
-            started_at: chrono::Utc::now(),
-            completed_at: chrono::Utc::now(),
+            started_at: jiff::Timestamp::now(),
+            completed_at: jiff::Timestamp::now(),
             duration_seconds: 5,
             logical_bytes: 1024,
             stored_bytes: 512,
@@ -556,8 +560,8 @@ mod tests {
             engine: "mysql".into(),
             database: "legacy_db".into(),
             server_version: "8.0".into(),
-            started_at: chrono::Utc::now(),
-            completed_at: chrono::Utc::now(),
+            started_at: jiff::Timestamp::now(),
+            completed_at: jiff::Timestamp::now(),
             duration_seconds: 10,
             logical_bytes: 2048,
             stored_bytes: 1024,

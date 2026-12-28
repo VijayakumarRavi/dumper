@@ -5,6 +5,19 @@ All notable changes to Dumper will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Rust callers now use `jiff::Timestamp` for repository, snapshot, lock, and signing timestamps. Stored timestamps remain RFC 3339.
+- Stream producers must close the writer after the trailer. The decoder checks the byte count and rejects trailing data.
+- `check` and `verify` acquire shared locks. Grant write and delete access to `locks/` for these commands.
+
+### Fixed
+
+- Pruning stops on listing errors, incomplete S3 pages, and misplaced snapshot metadata. Failed blob deletions now return an error.
+- Snapshot lookups reject empty and ambiguous prefixes. Weekly retention groups dates by ISO week-year across New Year.
+
 ## [0.2.3] - 2026-09-30
 
 ### Fixed

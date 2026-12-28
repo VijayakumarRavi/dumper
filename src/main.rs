@@ -127,7 +127,9 @@ async fn execute_command_with_backend<B: StorageBackend + 'static>(
     match command {
         Commands::Init => {
             let password = resolve_password(cli, true)?;
-            let _engine = RepositoryEngine::init(backend, &password).await?;
+            let mut lock = RepositoryLock::acquire(backend.clone(), LockType::Exclusive).await?;
+            let result = RepositoryEngine::init(backend, &password).await;
+            result.and(lock.release().await)?;
             reporter.log_info(&format!(
                 "Successfully initialized repository at '{}'",
                 sanitize_secrets(repo_url)
@@ -138,7 +140,19 @@ async fn execute_command_with_backend<B: StorageBackend + 'static>(
             // All commands (including unlock) require opening and unlocking repository with password (SEC-02)
             let password = resolve_password(cli, false)?;
             let engine = RepositoryEngine::open(backend.clone(), &password).await?;
-            dispatch_engine_command(backend, engine, command, cli, reporter).await
+            let mode = match command {
+                Commands::Backup(_)
+                | Commands::Restore(_)
+                | Commands::Verify(_)
+                | Commands::Check => LockType::Shared,
+                Commands::Prune => LockType::Exclusive,
+                Commands::Forget(args) if !args.dry_run => LockType::Exclusive,
+                _ => return dispatch_engine_command(backend, engine, command, cli, reporter).await,
+            };
+            let mut lock = RepositoryLock::acquire(backend.clone(), mode).await?;
+            let result = dispatch_engine_command(backend, engine, command, cli, reporter).await;
+            // The CLI exits immediately on errors, before a spawned Drop cleanup can run.
+            result.and(lock.release().await)
         }
     }
 }
@@ -152,8 +166,7 @@ async fn dispatch_engine_command<B: StorageBackend + 'static>(
 ) -> Result<(), DumperError> {
     match command {
         Commands::Backup(args) => {
-            let start_time = chrono::Utc::now();
-            let mut lock = RepositoryLock::acquire(backend.clone(), LockType::Shared).await?;
+            let start_time = jiff::Timestamp::now();
 
             let db_adapter = AnyDatabaseAdapter::from_url(&args.database_url)?;
 
@@ -257,8 +270,9 @@ async fn dispatch_engine_command<B: StorageBackend + 'static>(
             let backup_stats = backup_res?;
             let (logical_bytes, _) = finish_res?;
 
-            let completed_time = chrono::Utc::now();
-            let duration_seconds = (completed_time - start_time).num_seconds().max(0) as u64;
+            let completed_time = jiff::Timestamp::now();
+            let duration_seconds =
+                completed_time.duration_since(start_time).as_secs().max(0) as u64;
 
             let snapshot = SnapshotMetadata {
                 id: snapshot_short_id.clone(),
@@ -282,7 +296,6 @@ async fn dispatch_engine_command<B: StorageBackend + 'static>(
 
             // Commit snapshot metadata atomically
             engine.commit_snapshot(&snapshot).await?;
-            lock.release().await?;
 
             let event = ProgressEvent {
                 event: "backup_complete",
@@ -337,11 +350,17 @@ async fn dispatch_engine_command<B: StorageBackend + 'static>(
                 println!("Server Version:    {}", snapshot.server_version);
                 println!(
                     "Started At:        {}",
-                    snapshot.started_at.with_timezone(&chrono::Local)
+                    snapshot
+                        .started_at
+                        .to_zoned(jiff::tz::TimeZone::system())
+                        .strftime("%Y-%m-%d %H:%M:%S %:z")
                 );
                 println!(
                     "Completed At:      {}",
-                    snapshot.completed_at.with_timezone(&chrono::Local)
+                    snapshot
+                        .completed_at
+                        .to_zoned(jiff::tz::TimeZone::system())
+                        .strftime("%Y-%m-%d %H:%M:%S %:z")
                 );
                 println!(
                     "Duration:          {}",
@@ -367,7 +386,6 @@ async fn dispatch_engine_command<B: StorageBackend + 'static>(
 
         Commands::Restore(args) => {
             let snapshot = engine.find_snapshot(&args.snapshot_id).await?;
-            let mut lock = RepositoryLock::acquire(backend.clone(), LockType::Shared).await?;
 
             reporter.log_info(&format!(
                 "Restoring snapshot '{}' ({}) into target database...",
@@ -405,7 +423,6 @@ async fn dispatch_engine_command<B: StorageBackend + 'static>(
             download_handle
                 .await
                 .map_err(|e| DumperError::Repository(format!("Download task panicked: {}", e)))??;
-            lock.release().await?;
 
             reporter.log_info(&format!(
                 "Restore completed successfully! Processed {} records, restored {} tables.",
@@ -467,7 +484,7 @@ async fn dispatch_engine_command<B: StorageBackend + 'static>(
         Commands::Check => {
             reporter.log_info("Performing repository integrity check...");
             let (snapshots_count, missing, orphaned) = engine.check().await?;
-            let temp_count = backend.count_temp_files().await.unwrap_or(0);
+            let temp_count = backend.count_temp_files().await?;
 
             println!("Repository Integrity Check:");
             println!("  Committed Snapshots:  {}", snapshots_count);
@@ -512,8 +529,6 @@ async fn dispatch_engine_command<B: StorageBackend + 'static>(
             }
 
             if !args.dry_run {
-                let mut lock =
-                    RepositoryLock::acquire(backend.clone(), LockType::Exclusive).await?;
                 for s in plan.remove {
                     engine.delete_snapshot(&s.id).await?;
                 }
@@ -527,17 +542,13 @@ async fn dispatch_engine_command<B: StorageBackend + 'static>(
                         format_bytes(deleted_bytes)
                     ));
                 }
-                lock.release().await?;
             }
 
             Ok(())
         }
 
         Commands::Prune => {
-            reporter.log_info("Acquiring exclusive lock for prune...");
-            let mut lock = RepositoryLock::acquire(backend.clone(), LockType::Exclusive).await?;
             let (deleted_count, deleted_bytes) = engine.prune().await?;
-            lock.release().await?;
 
             reporter.log_info(&format!(
                 "Prune complete: deleted {} unreferenced blob(s), freed {}",
