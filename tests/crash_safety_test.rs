@@ -1,3 +1,5 @@
+mod common;
+
 use dumper::cli::CompressionLevel;
 use dumper::repository::backend::StorageBackend;
 use dumper::repository::engine::RepositoryEngine;
@@ -191,7 +193,7 @@ async fn test_sigkill_during_s3_upload_crash_resilience() {
     let bucket = "sigkill-s3-test-bucket";
     let server = match TestGarageServer::start(bucket) {
         Some(s) => s,
-        None => return,
+        None => return common::skip_service("Garage"),
     };
 
     let s3_backend = Arc::new(

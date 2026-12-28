@@ -78,14 +78,16 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq postgresql mariadb-server curl openssl
-          # Add postgres utilities to PATH
-          echo "/usr/lib/postgresql/16/bin" >> $GITHUB_PATH
+          sudo apt-get install -y -qq postgresql libpq-dev mariadb-server curl openssl
+          pg_bin=$(pg_config --bindir)
+          "$pg_bin/initdb" --version
+          echo "$pg_bin" >> "$GITHUB_PATH"
+          echo "DUMPER_REQUIRE_TEST_SERVICES=1" >> "$GITHUB_ENV"
           sudo curl -sSL https://garagehq.deuxfleurs.fr/_releases/v1.3.1/x86_64-unknown-linux-musl/garage -o /usr/local/bin/garage
           sudo chmod +x /usr/local/bin/garage
 
       - name: Run Cargo Test
-        run: cargo test -r --all-targets --workspace
+        run: cargo test --locked -r --all-targets --workspace
 
   real-e2e:
     name: Real Services E2E (Deep Schema & Data Comparison)

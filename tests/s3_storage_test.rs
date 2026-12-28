@@ -1,3 +1,5 @@
+mod common;
+
 use dumper::cli::CompressionLevel;
 use dumper::repository::backend::StorageBackend;
 use dumper::repository::engine::RepositoryEngine;
@@ -198,10 +200,7 @@ async fn test_garage_s3_backup_restore_roundtrip_and_deduplication() {
     let bucket = "dumper-test-bucket";
     let server = match TestGarageServer::start(bucket) {
         Some(s) => s,
-        None => {
-            eprintln!("Garage not available or failed to start, skipping test.");
-            return;
-        }
+        None => return common::skip_service("Garage"),
     };
 
     let s3_backend = Arc::new(
@@ -295,7 +294,7 @@ async fn test_s3_403_forbidden_rejection_no_retry() {
     let bucket = "dumper-auth-test-bucket";
     let server = match TestGarageServer::start(bucket) {
         Some(s) => s,
-        None => return,
+        None => return common::skip_service("Garage"),
     };
 
     // Client with intentionally WRONG secret key
@@ -338,7 +337,7 @@ async fn test_s3_404_not_found() {
     let bucket = "dumper-404-test-bucket";
     let server = match TestGarageServer::start(bucket) {
         Some(s) => s,
-        None => return,
+        None => return common::skip_service("Garage"),
     };
 
     let client = S3Client::new(
@@ -419,7 +418,7 @@ async fn test_s3_missing_blob_and_corrupt_snapshot_detection() {
     let bucket = "dumper-corrupt-test-bucket";
     let server = match TestGarageServer::start(bucket) {
         Some(s) => s,
-        None => return,
+        None => return common::skip_service("Garage"),
     };
 
     let s3_backend = Arc::new(

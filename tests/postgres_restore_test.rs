@@ -1,3 +1,5 @@
+mod common;
+
 use dumper::database::postgres::PostgresAdapter;
 use dumper::database::{DatabaseAdapter, RestoreOptions};
 use dumper::stream::decoder::StreamDecoder;
@@ -208,10 +210,7 @@ async fn test_postgres_restore_propagates_postdata_error() {
     let _test_guard = PG_TEST_MUTEX.lock().await;
     let pg = match TestPgServer::start() {
         Some(server) => server,
-        None => {
-            eprintln!("PostgreSQL not available or failed to start, skipping test.");
-            return;
-        }
+        None => return common::skip_service("PostgreSQL"),
     };
 
     let adapter = PostgresAdapter::new(&pg.url());
@@ -293,10 +292,7 @@ async fn test_postgres_custom_types_and_precision_preserved() {
     let _test_guard = PG_TEST_MUTEX.lock().await;
     let pg = match TestPgServer::start() {
         Some(server) => server,
-        None => {
-            eprintln!("PostgreSQL not available or failed to start, skipping test.");
-            return;
-        }
+        None => return common::skip_service("PostgreSQL"),
     };
 
     let adapter = PostgresAdapter::new(&pg.url());
@@ -420,10 +416,7 @@ async fn test_postgres_sequence_and_serial_restoration_roundtrip() {
     let _test_guard = PG_TEST_MUTEX.lock().await;
     let pg = match TestPgServer::start() {
         Some(server) => server,
-        None => {
-            eprintln!("PostgreSQL not available or failed to start, skipping test.");
-            return;
-        }
+        None => return common::skip_service("PostgreSQL"),
     };
 
     let adapter = PostgresAdapter::new(&pg.url());
@@ -526,10 +519,7 @@ async fn test_postgres_restore_target_database_override() {
     let _test_guard = PG_TEST_MUTEX.lock().await;
     let pg = match TestPgServer::start() {
         Some(server) => server,
-        None => {
-            eprintln!("PostgreSQL not available or failed to start, skipping test.");
-            return;
-        }
+        None => return common::skip_service("PostgreSQL"),
     };
 
     assert!(pg.createdb("staging_db"), "Failed to create staging_db");
@@ -640,7 +630,7 @@ async fn test_postgres_tls_rejection_on_sslmode_require() {
             if is_initdb_available {
                 panic!("initdb is available but TestPgServer::start() failed");
             }
-            eprintln!("PostgreSQL not available or failed to start, skipping test.");
+            common::skip_service("PostgreSQL");
             return;
         }
     };
@@ -696,7 +686,7 @@ async fn test_postgres_tls_success_roundtrip() {
                     err
                 );
             } else {
-                eprintln!("PostgreSQL not installed, skipping test.");
+                common::skip_service("PostgreSQL");
                 return;
             }
         }
@@ -850,7 +840,7 @@ async fn test_postgres_concurrent_write_consistency() {
     let _test_guard = PG_TEST_MUTEX.lock().await;
     let pg = match TestPgServer::start() {
         Some(server) => server,
-        None => return,
+        None => return common::skip_service("PostgreSQL"),
     };
 
     let target_db = "concurrent_tx_db";
@@ -965,7 +955,7 @@ async fn test_postgres_concurrent_write_consistency() {
 async fn test_postgres_identity_roundtrip() {
     let _guard = PG_TEST_MUTEX.lock().await;
     let Some(pg) = TestPgServer::start() else {
-        eprintln!("Skipping test: PostgreSQL not available");
+        common::skip_service("PostgreSQL");
         return;
     };
     let url = format!("postgres://postgres@127.0.0.1:{}/postgres", pg.port);
@@ -1015,10 +1005,7 @@ async fn test_postgres_view_dependency_order_restoration() {
 
     let pg = match TestPgServer::start() {
         Some(s) => s,
-        None => {
-            eprintln!("Skipping test: postgresql not available in test environment");
-            return;
-        }
+        None => return common::skip_service("PostgreSQL"),
     };
 
     let source_db = "view_dep_source";
@@ -1102,10 +1089,7 @@ async fn test_postgres_libpq_key_value_connection_inspect() {
 
     let pg = match TestPgServer::start() {
         Some(s) => s,
-        None => {
-            eprintln!("Skipping test: postgresql not available in test environment");
-            return;
-        }
+        None => return common::skip_service("PostgreSQL"),
     };
 
     assert!(pg.createdb("libpq_kv_db"));
@@ -1133,10 +1117,7 @@ async fn test_postgres_libpq_key_value_backup_restore_roundtrip() {
 
     let pg = match TestPgServer::start() {
         Some(s) => s,
-        None => {
-            eprintln!("Skipping test: postgresql not available in test environment");
-            return;
-        }
+        None => return common::skip_service("PostgreSQL"),
     };
 
     assert!(pg.createdb("libpq_src"));
@@ -1217,10 +1198,7 @@ async fn test_postgres_extension_and_reserved_schema_roundtrip() {
 
     let pg = match TestPgServer::start() {
         Some(s) => s,
-        None => {
-            eprintln!("Skipping test: postgresql not available in test environment");
-            return;
-        }
+        None => return common::skip_service("PostgreSQL"),
     };
 
     assert!(pg.createdb("ext_src_db"));
@@ -1296,10 +1274,7 @@ async fn test_postgres_restore_single_transaction_rollback_on_failure() {
 
     let pg = match TestPgServer::start() {
         Some(s) => s,
-        None => {
-            eprintln!("Skipping test: postgresql not available in test environment");
-            return;
-        }
+        None => return common::skip_service("PostgreSQL"),
     };
 
     assert!(pg.createdb("single_tx_db"));
@@ -1390,7 +1365,7 @@ async fn test_postgres_restore_single_transaction_rollback_on_failure() {
 async fn test_postgres_partition_roundtrip() {
     let _guard = PG_TEST_MUTEX.lock().await;
     let Some(pg) = TestPgServer::start() else {
-        eprintln!("Skipping test: PostgreSQL not available");
+        common::skip_service("PostgreSQL");
         return;
     };
     let url = format!("postgres://postgres@127.0.0.1:{}/postgres", pg.port);

@@ -1,3 +1,5 @@
+mod common;
+
 use dumper::database::mysql::MysqlAdapter;
 use dumper::database::{DatabaseAdapter, RestoreOptions};
 use dumper::stream::decoder::StreamDecoder;
@@ -115,10 +117,7 @@ impl Drop for TestMysqlServer {
 async fn test_mysql_restore_propagates_insert_error() {
     let mysql = match TestMysqlServer::start() {
         Some(server) => server,
-        None => {
-            eprintln!("MariaDB/MySQL not available or failed to start, skipping test.");
-            return;
-        }
+        None => return common::skip_service("MariaDB"),
     };
 
     let adapter = MysqlAdapter::new(&mysql.url());
@@ -206,10 +205,7 @@ async fn test_mysql_restore_propagates_insert_error() {
 async fn test_mysql_restore_batch_inserts_and_escaping_roundtrip() {
     let mysql = match TestMysqlServer::start() {
         Some(server) => server,
-        None => {
-            eprintln!("MariaDB/MySQL not available or failed to start, skipping test.");
-            return;
-        }
+        None => return common::skip_service("MariaDB"),
     };
 
     let adapter = MysqlAdapter::new(&mysql.url());
@@ -337,10 +333,7 @@ async fn test_mysql_restore_batch_inserts_and_escaping_roundtrip() {
 async fn test_mysql_restore_transaction_rollback_on_failure() {
     let mysql = match TestMysqlServer::start() {
         Some(server) => server,
-        None => {
-            eprintln!("MariaDB/MySQL not available or failed to start, skipping test.");
-            return;
-        }
+        None => return common::skip_service("MariaDB"),
     };
 
     let adapter = MysqlAdapter::new(&mysql.url());
@@ -441,10 +434,7 @@ async fn test_mysql_restore_transaction_rollback_on_failure() {
 async fn test_mysql_binary_and_text_columns_roundtrip() {
     let mysql = match TestMysqlServer::start() {
         Some(s) => s,
-        None => {
-            eprintln!("Skipping test: mariadb not available");
-            return;
-        }
+        None => return common::skip_service("MariaDB"),
     };
 
     // Create table with VARCHAR, TEXT, VARBINARY, and BLOB columns
@@ -520,10 +510,7 @@ async fn test_mysql_binary_and_text_columns_roundtrip() {
 async fn test_mysql_key_value_connection_inspect() {
     let mysql = match TestMysqlServer::start() {
         Some(s) => s,
-        None => {
-            eprintln!("Skipping test: mariadb not available");
-            return;
-        }
+        None => return common::skip_service("MariaDB"),
     };
 
     let kv_conn = format!(
@@ -546,7 +533,7 @@ async fn test_mysql_key_value_connection_inspect() {
 #[tokio::test]
 async fn test_mysql_wide_rows_roundtrip() {
     let Some(mysql) = TestMysqlServer::start() else {
-        eprintln!("Skipping test: mariadb not available");
+        common::skip_service("MariaDB");
         return;
     };
     mysql.query(
