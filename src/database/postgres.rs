@@ -414,7 +414,7 @@ impl DatabaseAdapter for PostgresAdapter {
                 "SELECT n.nspname, c.relname \
                  FROM pg_class c \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE c.relkind = 'r' \
+                 WHERE c.relkind IN ('r', 'p') \
                    AND n.nspname NOT LIKE 'pg_%' \
                    AND n.nspname != 'information_schema' \
                  ORDER BY n.nspname, c.relname",
@@ -475,24 +475,41 @@ impl DatabaseAdapter for PostgresAdapter {
 
         let table_rows = client
             .query(
-                "SELECT n.nspname, c.relname \
-                 FROM pg_class c \
-                 JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE c.relkind = 'r' \
-                   AND n.nspname NOT LIKE 'pg_%' \
-                   AND n.nspname != 'information_schema' \
-                 ORDER BY n.nspname, c.relname",
+                "SELECT n.nspname, c.relname, parent_namespace.nspname, parent.relname,
+                        pg_get_expr(c.relpartbound, c.oid), pg_get_partkeydef(c.oid)
+                 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 LEFT JOIN pg_inherits i ON i.inhrelid = c.oid AND c.relispartition
+                 LEFT JOIN pg_class parent ON parent.oid = i.inhparent
+                 LEFT JOIN pg_namespace parent_namespace ON parent_namespace.oid = parent.relnamespace
+                 WHERE c.relkind IN ('r', 'p')
+                   AND n.nspname NOT LIKE 'pg_%'
+                   AND n.nspname != 'information_schema'
+                 ORDER BY CASE WHEN c.relispartition THEN
+                              (SELECT count(*) FROM pg_partition_ancestors(c.oid))
+                          ELSE 0 END, n.nspname, c.relname",
                 &[],
             )
             .await
             .map_err(|e| DumperError::Database(e.to_string()))?;
 
-        let mut table_names = Vec::new();
-        for row in table_rows {
-            let schema: String = row.get(0);
-            let table: String = row.get(1);
-            table_names.push((schema, table));
+        struct TableMeta {
+            schema: String,
+            name: String,
+            partition: Option<(String, String, String)>,
+            partition_key: Option<String>,
         }
+        let tables: Vec<_> = table_rows
+            .into_iter()
+            .map(|row| TableMeta {
+                schema: row.get(0),
+                name: row.get(1),
+                partition: row
+                    .get::<_, Option<String>>(4)
+                    .map(|bound| (row.get(2), row.get(3), bound)),
+                partition_key: row.get(5),
+            })
+            .collect();
 
         // 3. Stream Header
         let header = StreamHeader {
@@ -600,18 +617,22 @@ impl DatabaseAdapter for PostgresAdapter {
         // 3.6 Sequence Definitions
         let seq_ddl_rows = client
             .query(
-                "SELECT schemaname, sequencename, \
-                 'CREATE SEQUENCE IF NOT EXISTS \"' || schemaname || '\".\"' || sequencename || '\"' || \
-                 ' AS ' || data_type || \
-                 ' INCREMENT BY ' || increment_by || \
-                 ' MINVALUE ' || min_value || \
-                 ' MAXVALUE ' || max_value || \
-                 ' START WITH ' || start_value || \
-                 CASE WHEN cycle THEN ' CYCLE' ELSE ' NO CYCLE' END || \
-                 ' CACHE ' || cache_size || ';' \
-                 FROM pg_sequences \
-                 WHERE schemaname NOT LIKE 'pg_%' AND schemaname != 'information_schema' \
-                 ORDER BY schemaname, sequencename",
+                "SELECT ns.nspname, seq.relname, format('%I.%I', ns.nspname, seq.relname),
+                        format('INCREMENT BY %s MINVALUE %s MAXVALUE %s START WITH %s %s CACHE %s',
+                               s.seqincrement, s.seqmin, s.seqmax, s.seqstart,
+                               CASE WHEN s.seqcycle THEN 'CYCLE' ELSE 'NO CYCLE' END, s.seqcache),
+                        format_type(s.seqtypid, NULL),
+                        tn.nspname, tbl.relname, col.attname
+                 FROM pg_sequence s
+                 JOIN pg_class seq ON seq.oid = s.seqrelid
+                 JOIN pg_namespace ns ON ns.oid = seq.relnamespace
+                 LEFT JOIN pg_depend d ON d.classid = 'pg_class'::regclass
+                    AND d.objid = seq.oid AND d.refclassid = 'pg_class'::regclass AND d.deptype = 'i'
+                 LEFT JOIN pg_class tbl ON tbl.oid = d.refobjid
+                 LEFT JOIN pg_namespace tn ON tn.oid = tbl.relnamespace
+                 LEFT JOIN pg_attribute col ON col.attrelid = tbl.oid AND col.attnum = d.refobjsubid
+                 WHERE ns.nspname NOT LIKE 'pg_%' AND ns.nspname != 'information_schema'
+                 ORDER BY ns.nspname, seq.relname",
                 &[],
             )
             .await
@@ -619,10 +640,25 @@ impl DatabaseAdapter for PostgresAdapter {
                 DumperError::Database(format!("Failed to query sequence definitions: {}", e))
             })?;
 
+        let mut identity_sequences = HashMap::new();
         for srow in seq_ddl_rows {
             let schema: String = srow.get(0);
             let seq: String = srow.get(1);
-            let sql: String = srow.get(2);
+            let qualified_name: String = srow.get(2);
+            let options: String = srow.get(3);
+            let data_type: String = srow.get(4);
+            if let (Some(schema), Some(table), Some(column)) = (
+                srow.get::<_, Option<String>>(5),
+                srow.get::<_, Option<String>>(6),
+                srow.get::<_, Option<String>>(7),
+            ) {
+                identity_sequences.insert((schema, table, column), (qualified_name, options));
+                continue;
+            }
+            let sql = format!(
+                "CREATE SEQUENCE IF NOT EXISTS {} AS {} {};",
+                qualified_name, data_type, options
+            );
             encoder
                 .write_record(&StreamRecord::PreData(PreDataRecord {
                     name: format!("{}.{}", schema, seq),
@@ -633,8 +669,8 @@ impl DatabaseAdapter for PostgresAdapter {
 
         // Prepare the array of full table identifiers for targeted fetching
         let mut target_tables = Vec::new();
-        for (schema, table) in &table_names {
-            target_tables.push(format!("{}.{}", schema, table));
+        for table in &tables {
+            target_tables.push(format!("{}.{}", table.schema, table.name));
         }
 
         // Pre-fetch all column metadata for all target tables to avoid N+1 queries
@@ -647,20 +683,23 @@ impl DatabaseAdapter for PostgresAdapter {
                     a.attname::text, \
                     format_type(a.atttypid, a.atttypmod), \
                     not a.attnotnull, \
-                    pg_get_expr(d.adbin, d.adrelid) \
+                    pg_get_expr(d.adbin, d.adrelid), CASE WHEN c.relispartition THEN NULL ELSE a.attidentity END \
                  FROM pg_attribute a \
                  JOIN pg_class c ON c.oid = a.attrelid \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
                  LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+                 LEFT JOIN pg_attribute root_col ON c.relispartition AND \
+                   root_col.attrelid = pg_partition_root(c.oid) AND root_col.attname = a.attname \
+                   AND root_col.attnum > 0 AND NOT root_col.attisdropped \
                  WHERE (n.nspname || '.' || c.relname) = ANY($1) \
                    AND a.attnum > 0 AND NOT a.attisdropped \
-                 ORDER BY n.nspname, c.relname, a.attnum",
+                 ORDER BY n.nspname, c.relname, COALESCE(root_col.attnum, a.attnum)",
                 &[&target_tables],
             )
             .await
             .map_err(|e| DumperError::Database(e.to_string()))?;
 
-        type ColumnMetadata = (String, String, bool, Option<String>);
+        type ColumnMetadata = (String, String, bool, Option<String>, i8);
         let mut table_columns_map: HashMap<(String, String), Vec<ColumnMetadata>> = HashMap::new();
         for crow in all_col_rows {
             let schema: String = crow.get(0);
@@ -675,6 +714,7 @@ impl DatabaseAdapter for PostgresAdapter {
                 data_type,
                 is_nullable,
                 default_val,
+                crow.get::<_, Option<i8>>(6).unwrap_or_default(),
             ));
         }
 
@@ -682,20 +722,50 @@ impl DatabaseAdapter for PostgresAdapter {
         let mut tables_backed_up = 0;
         let total_rows = 0u64;
 
-        for (schema, table) in &table_names {
+        for meta in &tables {
+            let (schema, table) = (&meta.schema, &meta.name);
+            let mut column_options = Vec::new();
             let mut columns = Vec::new();
             let mut col_defs = Vec::new();
 
             if let Some(cols) = table_columns_map.remove(&(schema.clone(), table.clone())) {
-                for (col_name, data_type, is_nullable, default_val) in cols {
+                for (col_name, data_type, is_nullable, default_val, identity) in cols {
                     let mut def = format!("{} {}", quote_pg_identifier(&col_name), data_type);
                     if !is_nullable {
                         def.push_str(" NOT NULL");
                     }
-                    if let Some(ref d) = default_val {
+                    if identity == b'a' as i8 || identity == b'd' as i8 {
+                        let (sequence, options) = identity_sequences
+                            .remove(&(schema.clone(), table.clone(), col_name.clone()))
+                            .ok_or_else(|| {
+                                DumperError::Database(format!(
+                                    "Identity sequence missing for {}.{}.{}",
+                                    schema, table, col_name
+                                ))
+                            })?;
+                        let mode = if identity == b'a' as i8 {
+                            "ALWAYS"
+                        } else {
+                            "BY DEFAULT"
+                        };
+                        def.push_str(&format!(
+                            " GENERATED {} AS IDENTITY (SEQUENCE NAME {} {})",
+                            mode, sequence, options
+                        ));
+                    } else if let Some(ref d) = default_val {
                         def.push_str(&format!(" DEFAULT {}", d));
                     }
                     col_defs.push(def);
+                    if meta.partition.is_some() && (default_val.is_some() || !is_nullable) {
+                        let mut option = format!("{} WITH OPTIONS", quote_pg_identifier(&col_name));
+                        if !is_nullable {
+                            option.push_str(" NOT NULL");
+                        }
+                        if let Some(ref value) = default_val {
+                            option.push_str(&format!(" DEFAULT {}", value));
+                        }
+                        column_options.push(option);
+                    }
 
                     columns.push(TableColumnMeta {
                         name: col_name,
@@ -706,12 +776,41 @@ impl DatabaseAdapter for PostgresAdapter {
                 }
             }
 
-            let create_sql = format!(
-                "CREATE TABLE IF NOT EXISTS {}.{} ({});",
+            let mut create_sql = format!(
+                "CREATE TABLE IF NOT EXISTS {}.{}",
                 quote_pg_identifier(schema),
-                quote_pg_identifier(table),
-                col_defs.join(", ")
+                quote_pg_identifier(table)
             );
+            if let Some((parent_schema, parent_table, bound)) = &meta.partition {
+                create_sql.push_str(&format!(
+                    " PARTITION OF {}.{}",
+                    quote_pg_identifier(parent_schema),
+                    quote_pg_identifier(parent_table)
+                ));
+                if !column_options.is_empty() {
+                    create_sql.push_str(&format!(" ({})", column_options.join(", ")));
+                }
+                create_sql.push_str(&format!(" {}", bound));
+            } else {
+                create_sql.push_str(&format!(" ({})", col_defs.join(", ")));
+            }
+            if let Some(key) = &meta.partition_key {
+                create_sql.push_str(&format!(" PARTITION BY {}", key));
+            }
+            create_sql.push(';');
+
+            // A table attached as a partition can have a different physical column
+            // order. The recreated partition inherits the root's column order.
+            let copy_columns = if meta.partition.is_some() && !columns.is_empty() {
+                let names = columns
+                    .iter()
+                    .map(|column| quote_pg_identifier(&column.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(" ({})", names)
+            } else {
+                String::new()
+            };
 
             encoder
                 .write_record(&StreamRecord::TableSchema(TableSchemaRecord {
@@ -722,11 +821,17 @@ impl DatabaseAdapter for PostgresAdapter {
                 }))
                 .await?;
 
+            if meta.partition_key.is_some() {
+                tables_backed_up += 1;
+                continue;
+            }
+
             // Stream COPY Data directly
             let copy_sql = format!(
-                "COPY {}.{} TO STDOUT (FORMAT binary)",
+                "COPY {}.{}{} TO STDOUT (FORMAT binary)",
                 quote_pg_identifier(schema),
-                quote_pg_identifier(table)
+                quote_pg_identifier(table),
+                copy_columns
             );
             let copy_out = client.copy_out(&copy_sql).await.map_err(|e| {
                 DumperError::Database(format!("COPY OUT failed for {}.{}: {}", schema, table, e))
@@ -845,36 +950,40 @@ impl DatabaseAdapter for PostgresAdapter {
             })
             .collect();
 
-        let dep_rows = client
+        let func_rows = client
             .query(
-                "SELECT DISTINCT
-                    r.ev_class::int8 AS view_oid,
-                    d.refobjid::int8 AS ref_view_oid
-                 FROM pg_depend d
-                 JOIN pg_rewrite r ON r.oid = d.objid
-                 JOIN pg_class c1 ON c1.oid = r.ev_class AND c1.relkind IN ('v', 'm')
-                 JOIN pg_class c2 ON c2.oid = d.refobjid AND c2.relkind IN ('v', 'm')
-                 WHERE d.classid = 'pg_rewrite'::regclass
-                   AND d.refclassid = 'pg_class'::regclass
-                   AND r.ev_class <> d.refobjid",
+                "SELECT -p.oid::int8, n.nspname, p.proname, pg_get_functiondef(p.oid)
+                 FROM pg_proc p
+                 JOIN pg_namespace n ON n.oid = p.pronamespace
+                 WHERE p.prokind IN ('f', 'p')
+                   AND n.nspname NOT LIKE 'pg_%'
+                   AND n.nspname != 'information_schema'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM pg_depend d
+                     WHERE d.classid = 'pg_proc'::regclass
+                       AND d.objid = p.oid
+                       AND d.deptype = 'e'
+                   )",
                 &[],
             )
             .await
-            .map_err(|e| {
-                DumperError::Database(format!(
-                    "Failed to query view dependencies from pg_depend: {}",
-                    e
-                ))
-            })?;
+            .map_err(|e| DumperError::Database(format!("Failed to query functions: {}", e)))?;
 
-        let deps: Vec<(i64, i64)> = dep_rows
-            .into_iter()
-            .map(|row| (row.get(0), row.get(1)))
-            .collect();
+        // Negative IDs identify pg_proc; positive IDs identify pg_class.
+        let mut routines = HashMap::new();
+        for row in func_rows {
+            routines.insert(
+                row.get(0),
+                RoutineRecord {
+                    schema_name: row.get(1),
+                    name: row.get(2),
+                    routine_type: "FUNCTION".into(),
+                    sql: row.get(3),
+                },
+            );
+        }
 
-        let ordered_views = sort_views_topologically(raw_views, &deps);
-
-        for view in ordered_views {
+        for view in raw_views {
             let sql = if view.is_materialized {
                 format!(
                     "CREATE MATERIALIZED VIEW {}.{} AS {}",
@@ -895,49 +1004,44 @@ impl DatabaseAdapter for PostgresAdapter {
             } else {
                 "VIEW"
             };
-            encoder
-                .write_record(&StreamRecord::Routine(RoutineRecord {
+            routines.insert(
+                view.oid,
+                RoutineRecord {
                     schema_name: view.schema,
                     name: view.name,
                     routine_type: r_type.into(),
                     sql,
-                }))
-                .await?;
+                },
+            );
         }
 
-        // 7. Functions
-        let func_rows = client
+        let dep_rows = client
             .query(
-                "SELECT n.nspname, p.proname, pg_get_functiondef(p.oid)
-                 FROM pg_proc p
-                 JOIN pg_namespace n ON n.oid = p.pronamespace
-                 WHERE p.prokind IN ('f', 'p')
-                   AND n.nspname NOT LIKE 'pg_%'
-                   AND n.nspname != 'information_schema'
-                   AND NOT EXISTS (
-                     SELECT 1 FROM pg_depend d
-                     WHERE d.classid = 'pg_proc'::regclass
-                       AND d.objid = p.oid
-                       AND d.deptype = 'e'
-                   )",
+                "SELECT DISTINCT CASE WHEN d.classid = 'pg_proc'::regclass
+                                      THEN -d.objid::int8 ELSE r.ev_class::int8 END,
+                                 CASE WHEN d.refclassid = 'pg_proc'::regclass
+                                      THEN -d.refobjid::int8 ELSE d.refobjid::int8 END
+                 FROM pg_depend d
+                 LEFT JOIN pg_rewrite r
+                   ON d.classid = 'pg_rewrite'::regclass AND r.oid = d.objid
+                 WHERE (d.classid = 'pg_proc'::regclass OR r.rulename = '_RETURN')
+                   AND d.refclassid IN ('pg_proc'::regclass, 'pg_class'::regclass)",
                 &[],
             )
             .await
-            .map_err(|e| DumperError::Database(format!("Failed to query functions: {}", e)))?;
-
-        for row in func_rows {
-            let schema: String = row.get(0);
-            let func_name: String = row.get(1);
-            if let Some(func_def) = row.get::<_, Option<String>>(2) {
-                encoder
-                    .write_record(&StreamRecord::Routine(RoutineRecord {
-                        schema_name: schema,
-                        name: func_name,
-                        routine_type: "FUNCTION".into(),
-                        sql: func_def,
-                    }))
-                    .await?;
-            }
+            .map_err(|e| {
+                DumperError::Database(format!("Failed to query routine dependencies: {}", e))
+            })?;
+        let deps: Vec<(i64, i64)> = dep_rows
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        for id in dependency_order(&routines, &deps, |r| (&r.schema_name, &r.name)) {
+            encoder
+                .write_record(&StreamRecord::Routine(
+                    routines.remove(&id).expect("ordered routine exists"),
+                ))
+                .await?;
         }
 
         // 8. Secondary Indexes
@@ -950,6 +1054,7 @@ impl DatabaseAdapter for PostgresAdapter {
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
                  WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
                    AND n.nspname NOT LIKE 'pg_temp_%' \
+                   AND NOT EXISTS (SELECT 1 FROM pg_inherits pi WHERE pi.inhrelid = i.oid) \
                    AND NOT EXISTS ( \
                        SELECT 1 FROM pg_constraint con WHERE con.conindid = i.oid \
                    ) \
@@ -986,6 +1091,8 @@ impl DatabaseAdapter for PostgresAdapter {
                  WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
                    AND n.nspname NOT LIKE 'pg_temp_%'
                    AND con.contype IN ('p', 'f', 'u', 'c')
+                   AND con.conparentid = 0
+                   AND (NOT c.relispartition OR con.conislocal)
                  ORDER BY con.contype DESC", // Primary keys 'p', then others
                 &[],
             )
@@ -1022,7 +1129,7 @@ impl DatabaseAdapter for PostgresAdapter {
                  FROM pg_trigger t
                  JOIN pg_class c ON t.tgrelid = c.oid
                  JOIN pg_namespace n ON c.relnamespace = n.oid
-                 WHERE NOT t.tgisinternal
+                 WHERE NOT t.tgisinternal AND t.tgparentid = 0
                    AND n.nspname NOT LIKE 'pg_%' AND n.nspname != 'information_schema'",
                 &[],
             )
@@ -1341,12 +1448,18 @@ pub struct ViewMeta {
 /// Ties between views with equal dependency priority are resolved alphabetically by `(schema, name)`.
 /// If a cyclic dependency is detected, remaining views fall back to alphabetical ordering with a warning.
 pub fn sort_views_topologically(views: Vec<ViewMeta>, deps: &[(i64, i64)]) -> Vec<ViewMeta> {
-    if views.is_empty() {
-        return views;
-    }
+    let mut by_id: HashMap<_, _> = views.into_iter().map(|v| (v.oid, v)).collect();
+    dependency_order(&by_id, deps, |v| (&v.schema, &v.name))
+        .into_iter()
+        .filter_map(|id| by_id.remove(&id))
+        .collect()
+}
 
-    let view_map: HashMap<i64, ViewMeta> = views.into_iter().map(|v| (v.oid, v)).collect();
-
+fn dependency_order<T>(
+    view_map: &HashMap<i64, T>,
+    deps: &[(i64, i64)],
+    names: impl Fn(&T) -> (&str, &str),
+) -> Vec<i64> {
     let mut in_deps: HashMap<i64, HashSet<i64>> = HashMap::new();
     let mut out_deps: HashMap<i64, Vec<i64>> = HashMap::new();
 
@@ -1367,11 +1480,11 @@ pub fn sort_views_topologically(views: Vec<ViewMeta>, deps: &[(i64, i64)]) -> Ve
 
     // Ready set: views with 0 incoming dependencies.
     // Stored as (schema, name, oid) in BTreeSet for deterministic alphabetical tie-breaking.
-    let mut ready: BTreeSet<(String, String, i64)> = BTreeSet::new();
+    let mut ready: BTreeSet<(&str, &str, i64)> = BTreeSet::new();
     for (&oid, dep_set) in &in_deps {
         if dep_set.is_empty() {
-            let v = &view_map[&oid];
-            ready.insert((v.schema.clone(), v.name.clone(), oid));
+            let (schema, name) = names(&view_map[&oid]);
+            ready.insert((schema, name, oid));
         }
     }
 
@@ -1380,15 +1493,15 @@ pub fn sort_views_topologically(views: Vec<ViewMeta>, deps: &[(i64, i64)]) -> Ve
 
     while let Some((_, _, oid)) = ready.pop_first() {
         visited.insert(oid);
-        sorted.push(view_map[&oid].clone());
+        sorted.push(oid);
 
         if let Some(dependents) = out_deps.get(&oid) {
             for &dep_oid in dependents {
                 if let Some(pending) = in_deps.get_mut(&dep_oid) {
                     pending.remove(&oid);
                     if pending.is_empty() && !visited.contains(&dep_oid) {
-                        let dep_view = &view_map[&dep_oid];
-                        ready.insert((dep_view.schema.clone(), dep_view.name.clone(), dep_oid));
+                        let (schema, name) = names(&view_map[&dep_oid]);
+                        ready.insert((schema, name, dep_oid));
                     }
                 }
             }
@@ -1398,14 +1511,14 @@ pub fn sort_views_topologically(views: Vec<ViewMeta>, deps: &[(i64, i64)]) -> Ve
     // If there's a cycle or unvisited views, fall back to alphabetical for remaining
     if sorted.len() < view_map.len() {
         eprintln!(
-            "Warning: circular dependency detected among PostgreSQL views; falling back to alphabetical order for remaining views"
+            "Warning: circular dependency detected among PostgreSQL routines or views; falling back to alphabetical order for remaining views"
         );
         let mut remaining: Vec<_> = view_map
-            .values()
-            .filter(|v| !visited.contains(&v.oid))
-            .cloned()
+            .keys()
+            .filter(|id| !visited.contains(*id))
+            .copied()
             .collect();
-        remaining.sort_by(|a, b| (&a.schema, &a.name).cmp(&(&b.schema, &b.name)));
+        remaining.sort_by_key(|id| (names(&view_map[id]), *id));
         sorted.extend(remaining);
     }
 

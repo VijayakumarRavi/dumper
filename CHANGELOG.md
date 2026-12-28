@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- MySQL backups retain writable columns with generated defaults. Older backups can omit historical values such as creation timestamps. Take a fresh backup and compare the restored values against the source before relying on it.
+- MySQL batches now account for serialized row size. Individual rows still need to fit the stream frame limit.
+- PostgreSQL restores retain identity sequence settings, partition hierarchies, and catalog dependencies between functions and views.
 - Pruning stops on listing errors, incomplete S3 pages, and misplaced snapshot metadata. Failed blob deletions now return an error.
 - Snapshot lookups reject empty and ambiguous prefixes. Weekly retention groups dates by ISO week-year across New Year.
 

@@ -9,7 +9,7 @@ DB_URL="${1:-postgres://postgres:testpassword@127.0.0.1:5432/e2e_pg}"
 REPO="${2:-/tmp/dumper-pg-e2e-repo}"
 DUMPER_BIN="${3:-./target/release/dumper}"
 
-echo "=== [E2E Postgres] Validating against $DB_URL ==="
+echo "=== [E2E Postgres] Running restore drill ==="
 
 WORKDIR=$(mktemp -d)
 trap 'rm -rf "$WORKDIR"' EXIT
@@ -17,7 +17,7 @@ trap 'rm -rf "$WORKDIR"' EXIT
 export DUMPER_PASSWORD="${DUMPER_PASSWORD:-e2e-test-password}"
 
 # 1. Setup rich schema
-psql "$DB_URL" << 'EOSQL'
+psql "$DB_URL" -v ON_ERROR_STOP=1 << 'EOSQL'
 DROP TABLE IF EXISTS employees CASCADE;
 DROP TABLE IF EXISTS departments CASCADE;
 DROP TABLE IF EXISTS audit_log CASCADE;
